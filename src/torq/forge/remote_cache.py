@@ -85,7 +85,8 @@ def _configured_cache_settings(
         raise ComponentError(f"Invalid YAML in cache configuration {path}: {error}") from error
     if not isinstance(config, dict):
         raise ComponentError(f"Cache configuration {path} must contain a YAML mapping")
-    unknown = config.keys() - {"s3_caches", "ecr_caches", "aws_credentials", "sccache"}
+    unknown = config.keys() - {"s3_caches", "ecr_caches", "aws_credentials", "sccache", 
+                               "aws_region", "role_arn"}
     if unknown:
         raise ComponentError(f"Unknown cache configuration fields in {path}: {unknown}")
 
