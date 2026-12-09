@@ -1,0 +1,509 @@
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+
+from ._common import (
+    DEFAULT_CACHE_DIR, REPO_ROOT, ComponentError, _dependency_parts, _file_hash,
+    _human_size, _is_name, _run,
+    _write_json_output, logger,
+)
+from .project import Project
+from .remote_cache import RemoteCache, _configured_cache_settings, _remote_location
+
+
+def _add_options(
+    parser: argparse.ArgumentParser, *, include_commit: bool = True
+) -> None:
+    """Adds the options shared by all subcommands."""
+    if include_commit:
+        parser.add_argument(
+            "--commit",
+            default="HEAD",
+            help="Root repository commit to build (default: HEAD)",
+        )
+    parser.add_argument(
+        "--cache-dir",
+        type=Path,
+        default=DEFAULT_CACHE_DIR,
+        help=f"Local cache directory (default: {DEFAULT_CACHE_DIR})",
+    )
+    parser.add_argument(
+        "--parameters",
+        type=Path,
+        help="JSON mapping of component names to environment variables included in source hashes",
+    )
+
+
+def _read_parameters(path: Path | None) -> dict[str, dict[str, str]] | None:
+    if path is None:
+        return None
+    try:
+        parameters = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise ComponentError(f"Unable to read build parameters {path}: {error}") from error
+    if not isinstance(parameters, dict):
+        raise ComponentError(f"Build parameters in {path} must be a JSON object")
+    return parameters
+
+
+def _read_manifest(value: str) -> dict[str, Any]:
+    try:
+        text = Path(value[1:]).read_text(encoding="utf-8") if value.startswith("@") else value
+        manifest = json.loads(text)
+    except (OSError, UnicodeError, json.JSONDecodeError) as error:
+        raise ComponentError(f"Unable to read manifest: {error}") from error
+    if not isinstance(manifest, dict):
+        raise ComponentError("The manifest must be a JSON object")
+    return manifest
+
+
+def _manifest_entry(manifest: dict[str, Any], name: str, artifact_type: str) -> dict[str, Any]:
+    if not _is_name(name):
+        raise ComponentError(f"Invalid component name: {name}")
+    entry = manifest.get(name)
+    if not isinstance(entry, dict) or entry.get("hit") is not True:
+        raise ComponentError(f"Component {name} is not available in the manifest")
+    if entry.get("artifact_type") != artifact_type:
+        raise ComponentError(f"Component {name} is not a {artifact_type} in the manifest")
+    return entry
+
+
+def _download_archive(reference: str, manifest: dict[str, Any], output: Path) -> None:
+    name, artifact = _dependency_parts(reference)
+    if not _is_name(artifact) or (
+        ":" in reference and (reference.count(":") != 1 or reference.endswith(":"))
+    ):
+        raise ComponentError(f"Invalid artifact reference: {reference}")
+    entry = _manifest_entry(manifest, name, "archive")
+    named = entry.get("named_artifacts")
+    if not isinstance(named, bool):
+        raise ComponentError(f"Component {name}: invalid artifact declaration in manifest")
+    if named and ":" not in reference:
+        raise ComponentError(f"Component {name}: select an artifact using component:artifact")
+    if not named and artifact != name:
+        raise ComponentError(f"Component {name}: unknown artifact {artifact}")
+    hashes = entry.get("artifact_hashes")
+    artifact_hash = hashes.get(artifact) if isinstance(hashes, dict) else None
+    if not isinstance(artifact_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", artifact_hash):
+        raise ComponentError(f"Component {name}: invalid or missing hash for artifact {artifact}")
+    locations = entry.get("archive_locations")
+    urls = locations.get(artifact) if isinstance(locations, dict) else None
+    if not isinstance(urls, list) or not all(isinstance(url, str) for url in urls):
+        raise ComponentError(f"Component {name}: invalid archive locations for {artifact}")
+    if not urls:
+        raise ComponentError(f"Component {name}: no remote archive available for {artifact}")
+
+    key = f"artifacts/{name}/{artifact_hash}"
+    remote_locations = []
+    for url in urls:
+        suffix = f"/{key}"
+        if not url.endswith(suffix):
+            raise ComponentError(f"Invalid archive location: {url}")
+        try:
+            remote_locations.append(_remote_location("ro:" + url[:-len(suffix)], kind="s3"))
+        except argparse.ArgumentTypeError as error:
+            raise ComponentError(f"Invalid archive location: {url}") from error
+
+    _, _, credentials, _ = _configured_cache_settings()
+    cache = RemoteCache(output.parent, [], [], lambda _: False, aws_credentials=credentials)
+    try:
+        with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as temporary:
+            downloaded = Path(temporary.name)
+        try:
+            for location in remote_locations:
+                if cache._download(location, key, downloaded):
+                    if _file_hash(downloaded) != artifact_hash:
+                        raise ComponentError(f"Cached artifact hash mismatch: {location.location}")
+                    os.replace(downloaded, output)
+                    return
+            raise ComponentError(f"Remote archive is no longer available for {reference}")
+        finally:
+            downloaded.unlink(missing_ok=True)
+    except OSError as error:
+        raise ComponentError(f"Unable to write archive {output}: {error}") from error
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parses the command line."""
+    parser = argparse.ArgumentParser(
+        description="Build repository components with local and optional S3/ECR caches.",
+        epilog=(
+            "Caches default to TORQ_FORGE_CONFIG or ~/.config/torq-forge/config.yml. "
+            "Any CLI cache option replaces all configured remote caches. "
+            "Commands use the selected commit. Builds reject a dirty checkout unless "
+            "--ignore-dirty is set."
+        ),
+    )
+    parser.add_argument("--verbose", action="store_true", help="Enable info logging")
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging with timings")
+    parser.add_argument(
+        "-i", "--ignore-dirty", action="store_true",
+        help="Allow building with a dirty working tree",
+    )
+    subparsers = parser.add_subparsers(dest="action", required=True)
+
+    download_parser = subparsers.add_parser(
+        "download-archive", help="Download an archive using a JSON result, without a checkout"
+    )
+    download_parser.add_argument("--manifest", required=True, help="JSON result or @file")
+    download_parser.add_argument("--output", required=True, type=Path, help="Destination file")
+    download_parser.add_argument("component", help="Component name or component:artifact")
+    image_name_parser = subparsers.add_parser(
+        "get-docker-image-name", help="Print a registry image reference from a JSON result"
+    )
+    image_name_parser.add_argument("--manifest", required=True, help="JSON result or @file")
+    image_name_parser.add_argument("component", help="Component name")
+
+    list_parser = subparsers.add_parser("list", help="List components at a commit")
+    _add_options(list_parser)
+
+    check_parser = subparsers.add_parser(
+        "check",
+        help="Validate all component manifests and declared source paths",
+        description=(
+            "Check every manifest's format, declared source paths (including Dockerfiles "
+            "and submodules), and dependency artifact references at --commit (default: "
+            "HEAD). Report all errors and exit nonzero if any component is invalid. "
+            "Does not build or consult artifact caches; uncommitted changes are ignored."
+        ),
+    )
+    _add_options(check_parser)
+
+    compare_parser = subparsers.add_parser(
+        "compare",
+        help="Compare component sources and cached dependency output hashes between commits",
+        description=(
+            "Report changed declared source paths (including each component's build "
+            "directory) and direct dependency source/output changes. Use cached source "
+            "IDs and local or remote metadata; never build, download artifacts, or pull "
+            "images. Missing output hashes are reported as unknown."
+        ),
+    )
+    _add_options(compare_parser, include_commit=False)
+    compare_parser.add_argument("old_commit", help="Root repository commit to compare from")
+    compare_parser.add_argument("new_commit", help="Root repository commit to compare to")
+
+    for action, description in (
+        ("build", "Build components and their dependencies in a reusable cached worktree"),
+        ("clean", "Remove components and their artifacts from the local cache"),
+        ("check-cache", "Check whether components and dependencies are cached"),
+        ("check-credentials", "Check access to configured remote caches"),
+        ("get-source-hash", "Print the source hash for a component"),
+        ("get-artifact-path", "Print the path to a cached file artifact"),
+        ("get-docker-image", "Print a usable name (registry reference, local tag or ID) of a cached Docker image"),
+        ("get-artifact-size", "Print artifact sizes in bytes from the local or remote cache without downloading"),
+    ):
+        action_parser = subparsers.add_parser(action, help=description)
+        _add_options(action_parser)
+        if action == "check-credentials":
+            action_parser.description = (
+                "Check read-only access to every configured S3 bucket and ECR registry. "
+                "Does not upload cache data or perform Docker login."
+            )
+        if action == "get-artifact-size":
+            action_parser.add_argument(
+                "-H", "--human-readable",
+                action="store_true",
+                help="Print sizes with binary units (KiB, MiB, ...) instead of bytes",
+            )
+        if action == "check-cache":
+            action_parser.description = (
+                "Print hit/miss status to stdout and miss reasons to stderr. "
+                "Sources, dependencies, and parameters are compared with the most "
+                "recent local cache entry containing input details. Older entries "
+                "and cold caches report an unknown reason."
+            )
+            action_parser.add_argument(
+                "--batch",
+                action="store_true",
+                help=(
+                    "Report each component's hit/miss on a separate tab-delimited line; "
+                    "a cache miss does not set a failure exit code"
+                ),
+            )
+            action_parser.add_argument(
+                "--pretty-summary",
+                type=Path,
+                metavar="PATH",
+                help=(
+                    "Write a Markdown Mermaid dependency graph with colored hit/miss "
+                    "labels for all requested components and transitive dependencies to PATH"
+                ),
+            )
+            action_parser.add_argument(
+                "--json-output",
+                type=Path,
+                metavar="PATH",
+                help=(
+                    "With --batch, write a JSON object mapping each component to its hit "
+                    "status and, on a hit, its source and artifact hashes (and the ECR "
+                    "reference of Docker images) to PATH"
+                ),
+            )
+        if action == "get-artifact-path":
+            action_parser.add_argument(
+                "--manifest",
+                help=(
+                    "JSON object, or @file containing one, as printed by --json-output; selects "
+                    "the artifact by the hash it lists instead of resolving the current "
+                    "commit's sources"
+                ),
+            )
+        if action == "build":
+            action_parser.add_argument(
+                "--json-output",
+                type=Path,
+                metavar="PATH",
+                help="Write a JSON object mapping each built component to its hashes to PATH",
+            )
+        if action != "check-credentials":
+            action_parser.add_argument(
+                "components",
+                nargs=(
+                    "+"
+                    if action
+                    not in (
+                        "get-source-hash", "get-artifact-path", "get-docker-image",
+                        "get-artifact-size",
+                    )
+                    else 1
+                ),
+                help=(
+                    "Component name(s)"
+                    if action not in (
+                        "get-artifact-path", "get-docker-image", "get-artifact-size",
+                    )
+                    else (
+                        "Component name"
+                        if action == "get-docker-image"
+                        else "Component name or component:artifact"
+                    )
+                ),
+            )
+
+    return parser.parse_args(argv)
+
+
+def _check_workingtree() -> None:
+    """
+    Checks whether the working tree is clean. Exits with an error if it is not.
+    """
+    status = _run(
+        [
+            "git",
+            "--no-pager",
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "--branch",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+        cwd=REPO_ROOT,
+    )
+
+    if "\n" not in status:
+        return
+
+    logger.error(
+        "Working tree is not clean.\n"
+        "Git status (?? marks untracked files):\n%s",
+        status,
+    )
+    sys.exit(1)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Runs the command-line tool and returns its exit code."""
+    args = _parse_args(argv)
+    log_level = (
+        logging.DEBUG
+        if args.debug
+        else logging.INFO if args.verbose or args.action == "build" else logging.WARNING
+    )
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(asctime)s: %(levelname)s: %(message)s",
+    )
+    logging.getLogger().setLevel(logging.WARNING)
+    logger.setLevel(log_level)
+    try:
+        if args.action == "download-archive":
+            _download_archive(args.component, _read_manifest(args.manifest), args.output)
+            print(args.output.resolve())
+            return 0
+        if args.action == "get-docker-image-name":
+            entry = _manifest_entry(_read_manifest(args.manifest), args.component, "docker_image")
+            image = entry.get("image")
+            if not isinstance(image, str) or not image:
+                raise ComponentError(f"Component {args.component}: no remote Docker image available")
+            print(image)
+            return 0
+        s3_caches, ecr_caches, aws_credentials, sccache_environment = (
+            _configured_cache_settings()
+        )
+        if args.action == "build" and not args.ignore_dirty:
+            _check_workingtree()
+
+        project = Project(
+            REPO_ROOT, args.cache_dir,
+            args.old_commit if args.action == "compare" else args.commit,
+            s3_caches=s3_caches, ecr_caches=ecr_caches,
+            parameters=_read_parameters(args.parameters),
+            # Queries only check ECR for Docker images; builds still need them locally.
+            pull_images=args.action not in ("check-cache", "get-docker-image", "compare"),
+            aws_credentials=aws_credentials,
+            sccache_environment=sccache_environment,
+        )
+        if args.action == "compare":
+            other = Project(
+                REPO_ROOT, args.cache_dir, args.new_commit,
+                s3_caches=s3_caches, ecr_caches=ecr_caches,
+                parameters=project.parameters, pull_images=False,
+                aws_credentials=aws_credentials,
+                sccache_environment=sccache_environment,
+            )
+            project.compare(other)
+        elif args.action == "list":
+            print("\n".join(project.component_names()))
+        elif args.action == "check":
+            results = project.check()
+            invalid = 0
+            for name, errors in results.items():
+                print(f"{name}: {'invalid' if errors else 'valid'}")
+                if errors:
+                    invalid += 1
+                    for error in errors:
+                        print(f"Error: {name}: {error}", file=sys.stderr)
+            print(
+                f"Checked {len(results)} component manifest(s): "
+                f"{len(results) - invalid} valid, {invalid} invalid"
+            )
+            return 1 if invalid else 0
+        elif args.action == "build":
+            built = project.build(args.components)
+            if args.json_output:
+                _write_json_output(args.json_output, {
+                    name: project.describe(result) for name, result in built.items()
+                })
+                print(
+                    f"Build complete: {len(built)} component(s) "
+                    f"({', '.join(built)}); JSON results written to {args.json_output}"
+                )
+                return 0
+            for name, result in built.items():
+                for artifact in result.component.artifact_names:
+                    label = f"{name}:{artifact}" if result.component.named_artifacts else name
+                    print(f"{label}\t{result.source_hash}\t{result.artifact_hashes[artifact]}")
+        elif args.action == "clean":
+            project.clean(args.components)
+            for name in args.components:
+                print(f"Cleaned cache for component: {name}")
+        elif args.action == "check-cache":
+            if args.json_output and not args.batch:
+                raise ComponentError("--json-output requires --batch")
+            if args.batch or args.pretty_summary:
+                results = project.check_caches(
+                    args.components, pretty_summary=args.pretty_summary,
+                )
+                if not args.batch:
+                    hit = all(result is not None for result in results.values())
+                    print("hit" if hit else "miss")
+                    return 0 if hit else 1
+                if args.json_output:
+                    output = {
+                        name: {"hit": False} if result is None else project.describe(result)
+                        for name, result in results.items()
+                    }
+                    _write_json_output(args.json_output, output)
+                    hits = sum(result is not None for result in results.values())
+                    misses = len(results) - hits
+                    print(
+                        f"Cache check complete: {hits} hit(s), {misses} miss(es) "
+                        f"across {len(results)} component(s); JSON results written to "
+                        f"{args.json_output}"
+                    )
+                    for name, result in results.items():
+                        print(f"{name}: {'hit' if result is not None else 'miss'}")
+                    return 0
+                for name, result in results.items():
+                    print(f"{name}\t{'hit' if result is not None else 'miss'}")
+                return 0
+            hit = project.check_cache(args.components)
+            print("hit" if hit else "miss")
+            return 0 if hit else 1
+        elif args.action == "check-credentials":
+            if not isinstance(project.cache, RemoteCache):
+                print("No remote caches configured.")
+                return 0
+            results = project.cache.check_credentials()
+            invalid = 0
+            for location, error in results:
+                print(f"{location}: {'invalid' if error is not None else 'valid'}")
+                if error is not None:
+                    invalid += 1
+                    print(f"Error: {location}: {error}", file=sys.stderr)
+            print(
+                f"Checked {len(results)} remote cache location(s): "
+                f"{len(results) - invalid} valid, {invalid} invalid"
+            )
+            return 1 if invalid else 0
+        elif args.action == "get-artifact-path":
+            if args.manifest:
+                manifest = _read_manifest(args.manifest)
+                artifact_path = project.artifact_path_from_manifest(
+                    args.components[0], manifest
+                )
+            else:
+                artifact_path = project.artifact_path_for(args.components[0])
+            if artifact_path is None:
+                print(
+                    f"Artifact {args.components[0]} and its dependencies "
+                    "are not in the local cache",
+                    file=sys.stderr,
+                )
+                return 1
+            print(artifact_path.resolve())
+        elif args.action == "get-artifact-size":
+            sizes = project.artifact_sizes_for(args.components[0])
+            if sizes is None:
+                print(
+                    f"Artifact {args.components[0]} and its dependencies "
+                    "are not in the cache",
+                    file=sys.stderr,
+                )
+                return 1
+            for label, size in sizes.items():
+                print(f"{label}\t{_human_size(size) if args.human_readable else size}")
+        elif args.action == "get-docker-image":
+            docker_image = project.docker_image_for(args.components[0])
+            if docker_image is None:
+                print(
+                    f"Docker image {args.components[0]} and its dependencies "
+                    "are not in the local cache",
+                    file=sys.stderr,
+                )
+                return 1
+            print(docker_image)
+        else:
+            source_hash = project.source_hash_for(args.components[0])
+            if source_hash is None:
+                print(
+                    "Dependency artifacts are not in the local cache",
+                    file=sys.stderr,
+                )
+                return 1
+            print(source_hash)
+    except ComponentError as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+    return 0

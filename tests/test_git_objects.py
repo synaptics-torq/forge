@@ -1,0 +1,186 @@
+from pathlib import Path
+import subprocess
+import pytest
+
+from .support import (
+    _commit,
+    _create_repo,
+    _git,
+    components,
+)
+
+
+@pytest.mark.parametrize("include_nested", [False, True])
+@pytest.mark.parametrize("pin_behind_tip", [False, True])
+def test_only_declared_submodules_are_checked_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    include_nested: bool,
+    pin_behind_tip: bool,
+) -> None:
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    root = tmp_path / "root"
+    parent = tmp_path / "parent"
+    nested = tmp_path / "nested"
+    for repo in (root, parent, nested):
+        _create_repo(repo)
+
+    (nested / "history.txt").write_text("pinned\n")
+    _commit(nested, "add nested history")
+    _git(parent, "submodule", "add", nested.as_uri(), "deps/wanted")
+    _git(parent, "submodule", "add", nested.as_uri(), "deps/unlisted")
+    _commit(parent, "add nested submodules")
+    _git(root, "submodule", "add", parent.as_uri(), "vendor/parent")
+    if pin_behind_tip:
+        for repo in (parent, nested):
+            (repo / "history.txt").write_text("unpinned\n")
+            _commit(repo, "advance remote beyond pinned commit")
+
+    base = root / "build/components/base"
+    manifest = (
+        "type: archive\nartifact: base-output\n"
+        "docker_image:\n  type: hub\n  tag: ubuntu:24.04\n"
+        "submodules:\n"
+    )
+    if include_nested:
+        # Listing the child first must still initialize its parent first.
+        manifest += "  - vendor/parent/deps/wanted\n"
+    manifest += "  - vendor/parent\n"
+    if include_nested:
+        manifest += "sources:\n  - vendor/parent/deps/wanted/build/components/base\n"
+    (base / "manifest.yml").write_text(manifest)
+    (base / "build.sh").write_text(
+        'set -e\n'
+        'test -f vendor/parent/.gitmodules\n'
+        'test "$(git -C vendor/parent rev-list --count HEAD)" = 1\n'
+        'test ! -e vendor/parent/deps/unlisted/.git\n'
+        'if test -f vendor/parent/deps/wanted/.git; then\n'
+        '    test "$(git -C vendor/parent/deps/wanted rev-list --count HEAD)" = 1\n'
+        '    test "$(cat vendor/parent/deps/wanted/history.txt)" = pinned\n'
+        '    printf present > base-output\n'
+        'else\n'
+        '    printf absent > base-output\n'
+        'fi\n'
+    )
+    _commit(root, "declare component submodules")
+
+    project = components.Project(root, tmp_path / "cache", "HEAD")
+    resolved = project.build(["base"])["base"]
+    artifact = project.cache.artifact_path(
+        resolved.component, resolved.artifact_hash
+    )
+    assert artifact.read_text() == ("present" if include_nested else "absent")
+    assert project.source_hash_for("base") == resolved.source_hash
+
+
+def test_submodule_hash_only_tracks_listed_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    root = tmp_path / "root"
+    submodule = tmp_path / "submodule"
+    for repo in (root, submodule):
+        _create_repo(repo)
+
+    (submodule / "selected.txt").write_text("first\n")
+    _commit(submodule, "add selected source")
+    _git(root, "submodule", "add", str(submodule), "vendor/source")
+    (root / "build/components/base/manifest.yml").write_text(
+        "type: archive\nartifact: base-output\n"
+        "docker_image:\n  type: hub\n  tag: ubuntu:24.04\n"
+        "submodules:\n  - vendor/source\n"
+        "sources:\n  - vendor/source/selected.txt\n"
+    )
+    _commit(root, "declare selected source")
+    cache = tmp_path / "cache"
+    original = components.Project(root, cache, "HEAD")
+    source_hash = original.build(["base"])["base"].source_hash
+    assert original.check() == {"app": [], "base": []}
+
+    (submodule / "unlisted.txt").write_text("unlisted change\n")
+    _commit(submodule, "change unlisted source")
+    _git(root / "vendor/source", "pull", "--ff-only")
+    _commit(root, "advance submodule for unlisted change")
+    unlisted = components.Project(root, cache, "HEAD")
+    assert unlisted.source_hash_for("base") == source_hash
+    assert unlisted.check_cache(["base"])
+    capsys.readouterr()
+    original.compare(unlisted)
+    assert "vendor/source/selected.txt: changed" not in capsys.readouterr().out
+
+    (submodule / "selected.txt").write_text("second\n")
+    _commit(submodule, "change selected source")
+    _git(root / "vendor/source", "pull", "--ff-only")
+    _commit(root, "advance submodule for selected change")
+    selected = components.Project(root, cache, "HEAD")
+    assert selected.source_hash_for("base") != source_hash
+    assert not selected.check_cache(["base"])
+    assert original.source_hash_for("base") == source_hash
+    original.compare(selected)
+    assert "vendor/source/selected.txt: changed" in capsys.readouterr().out
+
+
+def test_submodule_hash_fetches_only_listed_path_objects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    root = tmp_path / "root"
+    submodule = tmp_path / "submodule"
+    for repo in (root, submodule):
+        _create_repo(repo)
+    (submodule / "src/listed").mkdir(parents=True)
+    (submodule / "src/listed/file.txt").write_text("listed\n")
+    (submodule / "src/unlisted.txt").write_text("unlisted\n")
+    (submodule / "docs").mkdir()
+    (submodule / "docs/readme.txt").write_text("docs\n")
+    _commit(submodule, "add sources")
+    _git(submodule, "config", "uploadpack.allowFilter", "true")
+    _git(submodule, "config", "uploadpack.allowAnySHA1InWant", "true")
+
+    _git(root, "submodule", "add", "../submodule", "vendor/source")
+    (root / "build/components/base/manifest.yml").write_text(
+        "type: archive\nartifact: base-output\n"
+        "submodules:\n  - vendor/source\n"
+        "sources:\n  - vendor/source/src/listed\n"
+    )
+    _commit(root, "declare listed source")
+    expected = components.Project(root, tmp_path / "cache", "HEAD").source_hash_for(
+        "base"
+    )
+
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", str(root), str(clone))
+    cache = tmp_path / "clone-cache"
+    project = components.Project(clone, cache, "HEAD")
+    assert project.source_hash_for("base") == expected
+    assert not any((clone / "vendor/source").iterdir())
+    assert not list(clone.glob(".git/worktrees/*"))
+
+    [cache_repo] = (cache / "git").iterdir()
+
+    def cached(revision: str) -> bool:
+        object_id = subprocess.run(
+            ["git", "rev-parse", revision],
+            cwd=submodule,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        return (
+            subprocess.run(
+                ["git", f"--git-dir={cache_repo}", "cat-file", "-e", object_id],
+                env={**components.os.environ, "GIT_NO_LAZY_FETCH": "1"},
+                capture_output=True,
+            ).returncode
+            == 0
+        )
+
+    assert cached("HEAD")
+    assert not cached("HEAD^")
+    assert cached("HEAD^{tree}")
+    assert cached("HEAD:src")
+    assert not cached("HEAD:src/listed")
+    assert not cached("HEAD:src/listed/file.txt")
+    assert not cached("HEAD:src/unlisted.txt")
+    assert not cached("HEAD:docs")
+    assert not cached("HEAD:build")

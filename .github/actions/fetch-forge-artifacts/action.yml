@@ -1,0 +1,61 @@
+name: Fetch Forge artifacts
+description: >-
+  Fetch Forge artifacts using a build manifest. The job must run the setup-forge
+  action first.
+
+inputs:
+  artifacts:
+    description: >-
+      One artifact per line: "<component[:artifact]> <destination-directory> [options]".
+      Options is a comma-separated list of: extract (unpack a .tgz into the
+      directory), name=<file> (destination file name, required for plain
+      files).
+    required: true
+  manifest:
+    description: >-
+      JSON result from Forge build or check-cache, or @FILE. Artifacts are
+      downloaded from the recorded remote locations without a checkout.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch artifacts
+      shell: bash
+      env:
+        ARTIFACTS: ${{ inputs.artifacts }}
+        MANIFEST: ${{ inputs.manifest }}
+      run: |
+        [[ -n "$MANIFEST" ]] || { echo "::error::A Forge manifest is required"; exit 1; }
+        temporary_file=""
+        trap '[[ -z "$temporary_file" ]] || rm -f -- "$temporary_file"' EXIT
+        while read -r reference destination options; do
+          [[ -z "$reference" ]] && continue
+          extract=false name=""
+          IFS=, read -ra flags <<< "$options"
+          for flag in "${flags[@]}"; do
+            case "$flag" in
+              extract) extract=true ;;
+              name=*) name="${flag#name=}" ;;
+              *) echo "::error::Unknown option $flag"; exit 1 ;;
+            esac
+          done
+          if [[ "$extract" != true && -z "$name" ]]; then
+            echo "::error::name= is required for $reference"
+            exit 1
+          fi
+          mkdir -p "$destination"
+          if [[ "$extract" == true ]]; then
+            [[ -n "$temporary_file" ]] || temporary_file=$(mktemp)
+            source="$temporary_file"
+          else
+            source="$destination/$name"
+          fi
+          torq-forge download-archive --manifest "$MANIFEST" --output "$source" "$reference" >/dev/null || {
+            echo "::error::Forge artifact $reference is not available"
+            exit 1
+          }
+          if [[ "$extract" == true ]]; then
+            tar -xzf "$source" -C "$destination"
+          fi
+        done <<< "$ARTIFACTS"

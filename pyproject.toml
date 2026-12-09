@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "torq-forge"
+version = "0.1.0"
+description = "Build artifact and component cache manager"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+dependencies = [
+    "boto3",
+    "PyYAML",
+]
+
+[project.scripts]
+torq-forge = "torq.forge.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["torq.forge*"]
+namespaces = true

@@ -1,0 +1,37 @@
+name: Set up Forge
+description: Install Forge from this repository and configure it for the job
+
+inputs:
+  config:
+    description: Forge configuration as a JSON object
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Forge
+      shell: bash
+      run: |
+        forge_repo="$(cd "$GITHUB_ACTION_PATH/../../.." && pwd)"
+        python3 -m pip install "$forge_repo"
+
+    - name: Write Forge configuration
+      shell: bash
+      env:
+        FORGE_CONFIG: ${{ inputs.config }}
+      run: |
+        if [[ -z "$FORGE_CONFIG" ]]; then
+          echo "::error::The Forge configuration must not be empty"
+          exit 1
+        fi
+
+        config_path="$RUNNER_TEMP/forge-config.json"
+        printf '%s\n' "$FORGE_CONFIG" | python3 -c '
+        import json
+        import sys
+
+        if not isinstance(json.load(sys.stdin), dict):
+            sys.exit("Forge configuration must be a JSON object")
+        '
+        printf '%s\n' "$FORGE_CONFIG" > "$config_path"
+        echo "TORQ_FORGE_CONFIG=$config_path" >> "$GITHUB_ENV"
