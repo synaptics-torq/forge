@@ -13,7 +13,7 @@ inputs:
     required: true
   manifest:
     description: >-
-      JSON result from Forge build or check-cache, or @FILE. Artifacts are
+      Artifact manifest JSON from Forge build or check, or a file path. Artifacts are
       downloaded from the recorded remote locations without a checkout.
     required: true
 
@@ -51,7 +51,7 @@ runs:
           else
             source="$destination/$name"
           fi
-          torq-forge download-archive --manifest "$MANIFEST" --output "$source" "$reference" >/dev/null || {
+          torq-forge download-archive --artifact-manifest "$MANIFEST" --output "$source" "$reference" >/dev/null || {
             echo "::error::Forge artifact $reference is not available"
             exit 1
           }

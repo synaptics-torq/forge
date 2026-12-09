@@ -17,13 +17,13 @@ from ._common import (
     _write_json_output, logger,
 )
 from .project import Project
-from .remote_cache import RemoteCache, _configured_cache_settings, _remote_location
+from .remote_cache import RemoteCache, RemoteLocation, _configured_cache_settings, _remote_location
 
 
 def _add_options(
     parser: argparse.ArgumentParser, *, include_commit: bool = True
 ) -> None:
-    """Adds the options shared by all subcommands."""
+    """Adds the options shared by repository subcommands."""
     if include_commit:
         parser.add_argument(
             "--commit",
@@ -57,7 +57,10 @@ def _read_parameters(path: Path | None) -> dict[str, dict[str, str]] | None:
 
 def _read_manifest(value: str) -> dict[str, Any]:
     try:
-        text = Path(value[1:]).read_text(encoding="utf-8") if value.startswith("@") else value
+        text = (
+            value if value.lstrip().startswith("{")
+            else Path(value.removeprefix("@")).read_text(encoding="utf-8")
+        )
         manifest = json.loads(text)
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ComponentError(f"Unable to read manifest: {error}") from error
@@ -77,7 +80,38 @@ def _manifest_entry(manifest: dict[str, Any], name: str, artifact_type: str) -> 
     return entry
 
 
-def _download_archive(reference: str, manifest: dict[str, Any], output: Path) -> None:
+def _manifest_references(
+    manifest: dict[str, Any], reference: str | None, artifact_type: str | None = None,
+) -> list[str]:
+    if reference is not None:
+        return [reference]
+    references = []
+    for name, entry in manifest.items():
+        if not isinstance(entry, dict):
+            raise ComponentError(f"Component {name}: invalid manifest entry")
+        if entry.get("hit") is not True:
+            if artifact_type is None:
+                raise ComponentError(f"Component {name} is not available in the manifest")
+            continue
+        if artifact_type is not None and entry.get("artifact_type") != artifact_type:
+            continue
+        hashes = entry.get("artifact_hashes")
+        if not isinstance(hashes, dict) or not hashes:
+            raise ComponentError(f"Component {name}: invalid artifact hashes in manifest")
+        references.extend(
+            f"{name}:{artifact}" if entry.get("named_artifacts") else name
+            for artifact in hashes
+        )
+    if not references:
+        raise ComponentError("No matching artifacts in the manifest")
+    if artifact_type is not None and len(references) != 1:
+        raise ComponentError("Multiple matching artifacts; select one using COMPONENT[:ARTIFACT]")
+    return references
+
+
+def _archive_locations(
+    reference: str, manifest: dict[str, Any],
+) -> tuple[str, str, list[RemoteLocation]]:
     name, artifact = _dependency_parts(reference)
     if not _is_name(artifact) or (
         ":" in reference and (reference.count(":") != 1 or reference.endswith(":"))
@@ -113,8 +147,17 @@ def _download_archive(reference: str, manifest: dict[str, Any], output: Path) ->
         except argparse.ArgumentTypeError as error:
             raise ComponentError(f"Invalid archive location: {url}") from error
 
+    return artifact_hash, key, remote_locations
+
+
+def _manifest_cache(directory: Path) -> RemoteCache:
     _, _, credentials, _ = _configured_cache_settings()
-    cache = RemoteCache(output.parent, [], [], lambda _: False, aws_credentials=credentials)
+    return RemoteCache(directory, [], [], lambda _: False, aws_credentials=credentials)
+
+
+def _download_archive(reference: str, manifest: dict[str, Any], output: Path) -> None:
+    artifact_hash, key, remote_locations = _archive_locations(reference, manifest)
+    cache = _manifest_cache(output.parent)
     try:
         with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as temporary:
             downloaded = Path(temporary.name)
@@ -132,13 +175,66 @@ def _download_archive(reference: str, manifest: dict[str, Any], output: Path) ->
         raise ComponentError(f"Unable to write archive {output}: {error}") from error
 
 
+def _manifest_image(manifest: dict[str, Any], name: str) -> str:
+    entry = _manifest_entry(manifest, name, "docker_image")
+    image = entry.get("image")
+    if not isinstance(image, str) or not image:
+        raise ComponentError(f"Component {name}: no remote Docker image in the manifest")
+    repository, separator, tag = image.rpartition(":")
+    try:
+        _remote_location("ro:" + repository, kind="ecr")
+    except argparse.ArgumentTypeError as error:
+        raise ComponentError(f"Component {name}: invalid remote Docker image: {image}") from error
+    if not separator or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", tag):
+        raise ComponentError(f"Component {name}: invalid remote Docker image: {image}")
+    return image
+
+
+def _manifest_sizes(manifest: dict[str, Any], reference: str | None) -> dict[str, int]:
+    cache = _manifest_cache(DEFAULT_CACHE_DIR)
+    sizes = {}
+    for selected in _manifest_references(manifest, reference):
+        name, artifact = _dependency_parts(selected)
+        entry = manifest.get(name)
+        if not isinstance(entry, dict):
+            raise ComponentError(f"Component {name} is not available in the manifest")
+        if entry.get("artifact_type") == "docker_image":
+            if selected not in (name, f"{name}:{name}"):
+                raise ComponentError(f"Component {name}: unknown artifact {artifact}")
+            image = _manifest_image(manifest, name)
+            repository, _, tag = image.rpartition(":")
+            location = _remote_location("ro:" + repository, kind="ecr")
+            size = cache.image_size_at(location, tag)
+            if size is None:
+                raise ComponentError(f"Remote Docker image is no longer available for {name}")
+            sizes[name] = size
+        else:
+            hashes = entry.get("artifact_hashes")
+            if ":" not in selected and entry.get("named_artifacts") is True:
+                if not isinstance(hashes, dict) or not hashes:
+                    raise ComponentError(f"Component {name}: invalid artifact hashes in manifest")
+                references = [f"{name}:{artifact}" for artifact in hashes]
+            else:
+                references = [selected]
+            for archive in references:
+                _, key, locations = _archive_locations(archive, manifest)
+                for location in locations:
+                    size = cache._s3_object_size(location, key)
+                    if size is not None:
+                        label = archive if entry["named_artifacts"] else name
+                        sizes[label] = size
+                        break
+                else:
+                    raise ComponentError(f"Remote archive is no longer available for {archive}")
+    return sizes
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parses the command line."""
     parser = argparse.ArgumentParser(
         description="Build repository components with local and optional S3/ECR caches.",
         epilog=(
             "Caches default to TORQ_FORGE_CONFIG or ~/.config/torq-forge/config.yml. "
-            "Any CLI cache option replaces all configured remote caches. "
             "Commands use the selected commit. Builds reject a dirty checkout unless "
             "--ignore-dirty is set."
         ),
@@ -151,17 +247,31 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     subparsers = parser.add_subparsers(dest="action", required=True)
 
-    download_parser = subparsers.add_parser(
-        "download-archive", help="Download an archive using a JSON result, without a checkout"
-    )
-    download_parser.add_argument("--manifest", required=True, help="JSON result or @file")
-    download_parser.add_argument("--output", required=True, type=Path, help="Destination file")
-    download_parser.add_argument("component", help="Component name or component:artifact")
+    for action, description in (
+        ("download-archive", "Download a recorded archive without a checkout"),
+        ("get-artifact-size", "Query recorded remote artifact sizes without downloading"),
+        ("get-docker-image", "Print the recorded remote Docker image reference"),
+    ):
+        action_parser = subparsers.add_parser(action, help=description)
+        action_parser.add_argument(
+            "--artifact-manifest", required=True, metavar="FILE",
+            help="Artifact manifest file produced by build or check",
+        )
+        action_parser.add_argument(
+            "component", nargs="?", help="Component or component:artifact selector",
+        )
+        if action == "download-archive":
+            action_parser.add_argument("--output", required=True, type=Path, help="Destination file")
+        elif action == "get-artifact-size":
+            action_parser.add_argument(
+                "-H", "--human-readable", action="store_true",
+                help="Print sizes with binary units instead of bytes",
+            )
     list_parser = subparsers.add_parser("list", help="List components at a commit")
     _add_options(list_parser)
 
     check_parser = subparsers.add_parser(
-        "check",
+        "check-components",
         help="Validate all component manifests and declared source paths",
         description=(
             "Check every manifest's format, declared source paths (including Dockerfiles "
@@ -188,12 +298,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     for action, description in (
         ("build", "Build components and their dependencies in a reusable cached worktree"),
-        ("clean", "Remove components and their artifacts from the local cache"),
-        ("check-cache", "Check whether components and dependencies are cached"),
+        ("check", "Check whether components and dependencies are cached"),
         ("check-credentials", "Check access to configured remote caches"),
-        ("get-source-hash", "Print the source hash for a component"),
-        ("get-docker-image", "Print a usable name (registry reference, local tag or ID) of a cached Docker image"),
-        ("get-artifact-size", "Print artifact sizes in bytes from the local or remote cache without downloading"),
     ):
         action_parser = subparsers.add_parser(action, help=description)
         _add_options(action_parser)
@@ -202,27 +308,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 "Check read-only access to every configured S3 bucket and ECR registry. "
                 "Does not upload cache data or perform Docker login."
             )
-        if action == "get-artifact-size":
-            action_parser.add_argument(
-                "-H", "--human-readable",
-                action="store_true",
-                help="Print sizes with binary units (KiB, MiB, ...) instead of bytes",
-            )
-        if action == "check-cache":
+        if action == "check":
             action_parser.description = (
                 "Print hit/miss status to stdout and miss reasons to stderr. "
                 "Sources, dependencies, and parameters are compared with the most "
                 "recent local cache entry containing input details. Older entries "
                 "and cold caches report an unknown reason."
             )
-            action_parser.add_argument(
-                "--batch",
-                action="store_true",
-                help=(
-                    "Report each component's hit/miss on a separate tab-delimited line; "
-                    "a cache miss does not set a failure exit code"
-                ),
-            )
+            action_parser.description += " Cache misses do not set a failure exit code."
             action_parser.add_argument(
                 "--pretty-summary",
                 type=Path,
@@ -232,46 +325,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     "labels for all requested components and transitive dependencies to PATH"
                 ),
             )
+        if action in ("build", "check"):
             action_parser.add_argument(
-                "--json-output",
+                "--artifact-manifest",
                 type=Path,
                 metavar="PATH",
-                help=(
-                    "With --batch, write a JSON object mapping each component to its hit "
-                    "status and, on a hit, its source and artifact hashes (and the ECR "
-                    "reference of Docker images) to PATH"
-                ),
-            )
-        if action == "build":
-            action_parser.add_argument(
-                "--json-output",
-                type=Path,
-                metavar="PATH",
-                help="Write a JSON object mapping each built component to its hashes to PATH",
+                help="Write component hit status, hashes and remote artifact locations to PATH",
             )
         if action != "check-credentials":
             action_parser.add_argument(
                 "components",
-                nargs=(
-                    "+"
-                    if action
-                    not in (
-                        "get-source-hash", "get-docker-image",
-                        "get-artifact-size",
-                    )
-                    else 1
-                ),
-                help=(
-                    "Component name(s)"
-                    if action not in (
-                        "get-docker-image", "get-artifact-size",
-                    )
-                    else (
-                        "Component name"
-                        if action == "get-docker-image"
-                        else "Component name or component:artifact"
-                    )
-                ),
+                nargs="+",
+                help="Component name(s)",
             )
 
     return parser.parse_args(argv)
@@ -321,9 +386,19 @@ def main(argv: list[str] | None = None) -> int:
     logging.getLogger().setLevel(logging.WARNING)
     logger.setLevel(log_level)
     try:
-        if args.action == "download-archive":
-            _download_archive(args.component, _read_manifest(args.manifest), args.output)
-            print(args.output.resolve())
+        if args.action in ("download-archive", "get-artifact-size", "get-docker-image"):
+            manifest = _read_manifest(args.artifact_manifest)
+            if args.action == "get-artifact-size":
+                for label, size in _manifest_sizes(manifest, args.component).items():
+                    print(f"{label}\t{_human_size(size) if args.human_readable else size}")
+            else:
+                artifact_type = "archive" if args.action == "download-archive" else "docker_image"
+                reference, = _manifest_references(manifest, args.component, artifact_type)
+                if args.action == "download-archive":
+                    _download_archive(reference, manifest, args.output)
+                    print(args.output.resolve())
+                else:
+                    print(_manifest_image(manifest, reference))
             return 0
         s3_caches, ecr_caches, aws_credentials, sccache_environment = (
             _configured_cache_settings()
@@ -337,7 +412,7 @@ def main(argv: list[str] | None = None) -> int:
             s3_caches=s3_caches, ecr_caches=ecr_caches,
             parameters=_read_parameters(args.parameters),
             # Queries only check ECR for Docker images; builds still need them locally.
-            pull_images=args.action not in ("check-cache", "get-docker-image", "compare"),
+            pull_images=args.action not in ("check", "compare"),
             aws_credentials=aws_credentials,
             sccache_environment=sccache_environment,
         )
@@ -352,7 +427,7 @@ def main(argv: list[str] | None = None) -> int:
             project.compare(other)
         elif args.action == "list":
             print("\n".join(project.component_names()))
-        elif args.action == "check":
+        elif args.action == "check-components":
             results = project.check()
             invalid = 0
             for name, errors in results.items():
@@ -368,56 +443,42 @@ def main(argv: list[str] | None = None) -> int:
             return 1 if invalid else 0
         elif args.action == "build":
             built = project.build(args.components)
-            if args.json_output:
-                _write_json_output(args.json_output, {
+            if args.artifact_manifest:
+                _write_json_output(args.artifact_manifest, {
                     name: project.describe(result) for name, result in built.items()
                 })
                 print(
                     f"Build complete: {len(built)} component(s) "
-                    f"({', '.join(built)}); JSON results written to {args.json_output}"
+                    f"({', '.join(built)}); artifact manifest written to {args.artifact_manifest}"
                 )
                 return 0
             for name, result in built.items():
                 for artifact in result.component.artifact_names:
                     label = f"{name}:{artifact}" if result.component.named_artifacts else name
                     print(f"{label}\t{result.source_hash}\t{result.artifact_hashes[artifact]}")
-        elif args.action == "clean":
-            project.clean(args.components)
-            for name in args.components:
-                print(f"Cleaned cache for component: {name}")
-        elif args.action == "check-cache":
-            if args.json_output and not args.batch:
-                raise ComponentError("--json-output requires --batch")
-            if args.batch or args.pretty_summary:
-                results = project.check_caches(
-                    args.components, pretty_summary=args.pretty_summary,
+        elif args.action == "check":
+            results = project.check_caches(
+                args.components, pretty_summary=args.pretty_summary,
+            )
+            if args.artifact_manifest:
+                output = {
+                    name: {"hit": False} if result is None else project.describe(result)
+                    for name, result in results.items()
+                }
+                _write_json_output(args.artifact_manifest, output)
+                hits = sum(result is not None for result in results.values())
+                misses = len(results) - hits
+                print(
+                    f"Cache check complete: {hits} hit(s), {misses} miss(es) "
+                    f"across {len(results)} component(s); artifact manifest written to "
+                    f"{args.artifact_manifest}"
                 )
-                if not args.batch:
-                    hit = all(result is not None for result in results.values())
-                    print("hit" if hit else "miss")
-                    return 0 if hit else 1
-                if args.json_output:
-                    output = {
-                        name: {"hit": False} if result is None else project.describe(result)
-                        for name, result in results.items()
-                    }
-                    _write_json_output(args.json_output, output)
-                    hits = sum(result is not None for result in results.values())
-                    misses = len(results) - hits
-                    print(
-                        f"Cache check complete: {hits} hit(s), {misses} miss(es) "
-                        f"across {len(results)} component(s); JSON results written to "
-                        f"{args.json_output}"
-                    )
-                    for name, result in results.items():
-                        print(f"{name}: {'hit' if result is not None else 'miss'}")
-                    return 0
+                for name, result in results.items():
+                    print(f"{name}: {'hit' if result is not None else 'miss'}")
+            else:
                 for name, result in results.items():
                     print(f"{name}\t{'hit' if result is not None else 'miss'}")
-                return 0
-            hit = project.check_cache(args.components)
-            print("hit" if hit else "miss")
-            return 0 if hit else 1
+            return 0
         elif args.action == "check-credentials":
             if not isinstance(project.cache, RemoteCache):
                 print("No remote caches configured.")
@@ -434,36 +495,6 @@ def main(argv: list[str] | None = None) -> int:
                 f"{len(results) - invalid} valid, {invalid} invalid"
             )
             return 1 if invalid else 0
-        elif args.action == "get-artifact-size":
-            sizes = project.artifact_sizes_for(args.components[0])
-            if sizes is None:
-                print(
-                    f"Artifact {args.components[0]} and its dependencies "
-                    "are not in the cache",
-                    file=sys.stderr,
-                )
-                return 1
-            for label, size in sizes.items():
-                print(f"{label}\t{_human_size(size) if args.human_readable else size}")
-        elif args.action == "get-docker-image":
-            docker_image = project.docker_image_for(args.components[0])
-            if docker_image is None:
-                print(
-                    f"Docker image {args.components[0]} and its dependencies "
-                    "are not in the local cache",
-                    file=sys.stderr,
-                )
-                return 1
-            print(docker_image)
-        else:
-            source_hash = project.source_hash_for(args.components[0])
-            if source_hash is None:
-                print(
-                    "Dependency artifacts are not in the local cache",
-                    file=sys.stderr,
-                )
-                return 1
-            print(source_hash)
     except ComponentError as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

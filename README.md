@@ -22,13 +22,45 @@ sophisticated scheduling, builds are performed sequentially as dependencies
 are resolved. If you need proper parallel builds you can call the tool to build individual
 components from a full-featured build system that can orchestrate parallel builds 
 (e.g. GitHub Actions).
-
  
+## How to use
+
+The tool is normally used as follows:
+
+1. The user checks if one or more components are available in the cache using 
+   the `torq-forge check` command:
+
+   ```console
+   $ torq-forge check --artifact-manifest results.json torq-host-build torq-astra-build
+   ```
+
+   If all the requested components are available in the cache, the `results.json`  
+   will contain the cached artifact information for those components.
+
+2. If any of the components are missing it launches the build for those components
+   using the `torq-forge build` command:
+
+   ```console
+   $ torq-forge build --artifact-manifest results.json torq-host-build torq-astra-build
+   ```
+
+   After the build completes, `results.json` will contain the cached artifact
+   information for those components (including cache hits and newly built artifacts).
+
+3. The user now can use the artifact manifest to fetch the artifacts, either directly
+   from the JSON or by using `torq-forge download-archive` and `torq-forge get-docker-image` 
+   commands:
+
+   ```console
+   $ torq-forge download-archive --artifact-manifest results.json torq-host-build:compiler-wheel
+   $ torq-forge get-docker-image --artifact-manifest results.json torq-build-image
+   ```
+
 ## How it works
 
 1. The selected root-repository commit (by default `HEAD`) supplies the component
    manifests and source tree. Component manifests live in
-   [`components/`](components/), one directory per component.
+   `build/components/`, one directory per component.
 2. Forge resolves each requested component's dependencies, including a selected
    artifact when a dependency has multiple outputs. It processes dependencies
    before their consumers.
@@ -50,7 +82,7 @@ does not make uncommitted files part of the build.
 
 ## Installation
 
-Forge requires Python 3.10 or later and Git. Install Forge and its Python
+Forge requires Python 3.12 or later and Git. Install Forge and its Python
 dependencies from this directory:
 
 ```sh
@@ -85,7 +117,9 @@ Global options go before the command:
 | `--debug` | Enable debug logging and timing details. |
 | `-i`, `--ignore-dirty` | Allow `build` from a dirty working tree. |
 
-These options are shared by commands unless noted:
+These options are shared by repository commands (`list`, `check-components`,
+`compare`, `build`, `check`, and `check-credentials`) unless noted.
+Manifest-consuming commands do not use a checkout or these options:
 
 | Option | Description |
 | --- | --- |
@@ -98,35 +132,40 @@ These options are shared by commands unless noted:
 | Command | Arguments and command-specific options | Behavior |
 | --- | --- | --- |
 | `list` | Shared options | Print component names defined at the selected commit. |
-| `check` | Shared options | Validate all component manifests, declared source paths, submodules, and dependency artifact references. Does not build or consult artifact caches. |
+| `check-components` | Shared options | Validate all component manifests, declared source paths, submodules, and dependency artifact references. Does not build or consult artifact caches. |
 | `compare` | `OLD_COMMIT NEW_COMMIT`; `--cache-dir`, `--parameters` | Compare declared source paths and direct dependency source/output hashes between commits. Does not build or download artifacts. Output hashes can be `unknown` when unavailable in cache metadata and inputs differ; when all build inputs match, the output is marked `unchanged`. Statuses are colored in interactive terminals unless `NO_COLOR` is set. |
-| `build` | `COMPONENT...`; shared options; `--json-output FILE` | Build requested components and their dependencies, reusing cached results. Prints component/artifact labels and hashes, or writes JSON results to the given file. Requires a clean working tree unless `--ignore-dirty` is set. |
-| `clean` | `COMPONENT...`; shared options | Remove the selected components' local cached artifacts and metadata. Does not remove remote cache entries. |
-| `check-cache` | `COMPONENT...`; shared options; `--batch`, `--pretty-summary FILE`, `--json-output FILE` | Check requested components and dependencies without building. Normally prints `hit` or `miss` and exits nonzero on a miss. `--batch` prints one tab-delimited component/status line and treats misses as results, not command failures. `--pretty-summary` writes a Markdown Mermaid dependency graph. `--json-output` requires `--batch` and writes each component's hit status and hashes. |
+| `build` | `COMPONENT...`; shared options; `--artifact-manifest FILE` | Build requested components and their dependencies, reusing cached results. Prints component/artifact labels and hashes, or writes an artifact manifest and prints a completion summary. Requires a clean working tree unless `--ignore-dirty` is set. |
+| `check` | `COMPONENT...`; shared options; `--pretty-summary FILE`, `--artifact-manifest FILE` | Check requested components and dependencies without building or pulling images. Prints one tab-delimited component/status line, or writes an artifact manifest and prints a summary with per-component statuses. Cache misses are results and do not cause a nonzero exit; errors still do. `--pretty-summary` writes a Markdown Mermaid dependency graph including transitive dependencies. |
 | `check-credentials` | Shared options; no component argument | Check read-only access to configured S3 buckets and ECR registries. Does not upload cache data or perform Docker login. |
-| `get-source-hash` | `COMPONENT`; shared options | Print the source hash, resolving dependency artifacts as needed. |
-| `get-docker-image` | `COMPONENT`; shared options | Print a usable registry reference, local tag, or image ID for a cached Docker image. Does not pull the image. |
-| `get-artifact-size` | `COMPONENT[:ARTIFACT]`; shared options; `-H`, `--human-readable` | Print cached artifact sizes in bytes, or binary units with `-H`. A component name reports all its artifacts. Remote sizes can be queried without downloading artifacts. |
-| `download-archive` | `COMPONENT[:ARTIFACT]`; `--manifest JSON`; `--output FILE` | Without a checkout, download a recorded S3 archive to a file and verify its SHA-256 hash. |
+| `get-artifact-size` | `--artifact-manifest FILE`; optional `COMPONENT[:ARTIFACT]`; `-H`, `--human-readable` | Query the recorded S3/ECR locations and print tab-delimited artifact labels and sizes in bytes, or binary units with `-H`. Defaults to all artifacts; a component selector reports all its outputs. Does not download archives or pull images. |
+| `download-archive` | `--artifact-manifest FILE`; `--output FILE`; optional `COMPONENT[:ARTIFACT]` | Download a recorded S3 archive and verify its SHA-256 hash before replacing the output. Infers the selector only when the manifest contains exactly one available archive artifact. |
+| `get-docker-image` | `--artifact-manifest FILE`; optional `COMPONENT` | Print the recorded remote ECR image reference, never a local tag or ID. Infers the component only when the manifest contains exactly one available Docker image. Does not contact ECR, authenticate, or pull the image. |
 
 `COMPONENT[:ARTIFACT]` selects an output from a component that declares named
 artifacts. A plain component name is sufficient for single-artifact components.
+`build` and `check` require at least one component; manifest output is optional.
+The old `check` is now `check-components`, and `check-cache` is now `check`.
+The old non-batch cache check and `--batch` flag are removed: `check` always
+uses batch behavior. `--json-output` and `--manifest` are replaced by
+`--artifact-manifest`. The `clean` and `get-source-hash` commands are removed.
 
 ### Examples
 
 ```sh
 # Inspect components and validate their manifests at HEAD.
 torq-forge list
-torq-forge check
+torq-forge check-components
 
 # Build a component and its dependencies at a specific commit.
-torq-forge build --commit 0123456789abcdef torq-host-build
+torq-forge build --commit 0123456789abcdef --artifact-manifest /tmp/build.json torq-host-build
 
 # Check several components and produce machine-readable cache results.
-torq-forge check-cache --batch --json-output /tmp/cache.json torq-host-build website
+torq-forge check --artifact-manifest /tmp/cache.json torq-host-build website
 
 # Use the result from any directory, without a source checkout.
-torq-forge download-archive --manifest @/tmp/cache.json --output /tmp/compiler.whl torq-host-build:torq-compiler-wheel
+torq-forge get-artifact-size --artifact-manifest /tmp/cache.json -H
+torq-forge download-archive --artifact-manifest /tmp/cache.json --output /tmp/compiler.whl torq-host-build:torq-compiler-wheel
+torq-forge get-docker-image --artifact-manifest /tmp/cache.json build-image
 
 # Compare component inputs between two commits.
 torq-forge compare OLD_COMMIT NEW_COMMIT
@@ -204,22 +243,105 @@ aws_credentials:
 Do not commit credentials. Prefer the AWS SDK's environment, profile, or role
 credentials where possible.
 
-## JSON manifests and output
+## Artifact manifest JSON
 
-`build --json-output FILE` writes a JSON object keyed by component name.
-`check-cache --batch --json-output FILE` writes the same information for hits
-and `{"hit": false}` for misses. Successful entries contain `hit`,
-`source_hash`, `artifact_hashes`, `artifact_type`, and `named_artifacts`.
-For archives, `archive_locations` maps each artifact name to a list of S3
-object URIs. For Docker images, `image` is the ECR reference, when available.
-Forge checks remote locations when producing JSON; a local-only hit has empty
-archive lists or no `image`. An S3 object may disappear or change after the
-check, so `download-archive` tries recorded locations in order and verifies the
-downloaded bytes against the recorded hash before replacing the output file.
+`build --artifact-manifest FILE` and `check --artifact-manifest FILE` write
+a UTF-8 JSON object keyed by component name. This is a result manifest, not
+the YAML component definition. There is no enclosing metadata or version field.
 
-The JSON can be passed as `--manifest @FILE` (or inline as `--manifest JSON`)
-to `download-archive` from any directory, without
-a Git checkout or the original cache configuration. Downloading requires AWS
-credentials with S3 read access through the standard AWS credential provider
-chain, or Forge's `aws_credentials` configuration. Pulling an ECR image
-requires appropriate registry authentication. No credentials are included in
+- `build` includes requested components and dependencies resolved during the
+  build. Every entry is a hit, including newly built components.
+- `check` includes only explicitly requested components, although it checks
+  their dependencies too. A dependency miss also makes its consumer a miss.
+  The optional pretty summary includes the full dependency graph but does
+  not add dependency entries to the JSON.
+- A miss is exactly `{"hit": false}`; no hashes or locations are known.
+  Inspect `hit` in the JSON rather than the exit status to detect misses.
+
+### Entry fields
+
+| Field | JSON type | Meaning |
+| --- | --- | --- |
+| `hit` | boolean | Required on every entry. `true` means Forge resolved the component and its dependencies from a build or cache. It does **not** guarantee remote availability. |
+| `source_hash` | string | Present on hits. A 64-character lowercase hexadecimal hash identifying build inputs: declared sources, dependency artifact hashes, and parameters. It is not the Git commit ID or the output hash. |
+| `artifact_type` | string | Present on hits: `archive` or `docker_image`. |
+| `named_artifacts` | boolean | Present on hits. `true` for the YAML `artifacts` mapping; `false` for a single `artifact` or Docker image. Determines artifact keys and selector syntax. |
+| `artifact_hashes` | object of strings | Present on hits. Maps each artifact name to its 64-character lowercase hexadecimal content hash. For a single unnamed archive or Docker image the key is the component name. Named archives use the YAML artifact names. Archive hashes are SHA-256 of the file bytes; Docker hashes identify the image configuration, not its registry manifest digest. |
+| `archive_locations` | object of string arrays | Present only for archive hits. The same keys as `artifact_hashes`, each mapping to an ordered list of S3 object URIs found when generating the manifest. Each URI ends in `/artifacts/COMPONENT/ARTIFACT_HASH`. An empty list means no configured remote copy was found, even if a local copy exists. |
+| `image` | string | Present only for Docker-image hits with a discovered remote image. An ECR reference of the form `REGISTRY/REPOSITORY:COMPONENT-ARTIFACT_HASH`. Omitted for local-only images. This is a Docker registry reference, without an `https://` prefix. |
+
+Example (hashes and locations are illustrative):
+
+```json
+{
+  "compiler": {
+    "hit": true,
+    "source_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "artifact_hashes": {
+      "wheel": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "tools": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    "artifact_type": "archive",
+    "named_artifacts": true,
+    "archive_locations": {
+      "wheel": [
+        "s3://example-build-cache/torq/artifacts/compiler/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      ],
+      "tools": []
+    }
+  },
+  "build-image": {
+    "hit": true,
+    "source_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "artifact_hashes": {
+      "build-image": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    },
+    "artifact_type": "docker_image",
+    "named_artifacts": false,
+    "image": "123456789012.dkr.ecr.us-east-1.amazonaws.com/torq:build-image-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  },
+  "website": {
+    "hit": false
+  }
+}
+```
+
+In this example, `compiler:wheel` can be downloaded, `compiler:tools` has no
+remote copy, and `website` cannot be consumed. A single unnamed archive instead
+has `named_artifacts: false` and uses its component name as the key in both
+`artifact_hashes` and `archive_locations`.
+
+### Consuming a manifest
+
+All three consumers accept `--artifact-manifest FILE` from any directory,
+without a Git checkout, component YAML, or the original cache configuration.
+Inline JSON objects and `@FILE` are also accepted, for integrations such as
+the fetch-artifacts GitHub action.
+
+```sh
+torq-forge get-artifact-size --artifact-manifest results.json compiler:wheel
+torq-forge download-archive --artifact-manifest results.json --output compiler.whl compiler:wheel
+torq-forge get-docker-image --artifact-manifest results.json build-image
+```
+
+`get-artifact-size` queries current remote sizes: S3 object byte lengths for
+archives and ECR compressed image sizes for Docker images. It does not sum
+sizes or use the local cache. Without a selector, it requires every manifest
+entry and artifact to be available remotely; use a selector to inspect a
+subset of a manifest containing misses or local-only outputs. All consumers
+exit nonzero for invalid selections or missing remote locations.
+
+Locations are a snapshot, not an availability guarantee. Size queries and
+downloads try recorded S3 locations in order if an object has disappeared.
+Downloads verify the recorded hash before atomically replacing the destination;
+a corrupt object causes an error and leaves any existing destination unchanged.
+`get-docker-image` simply returns the recorded reference, even if that image
+has since disappeared.
+
+Downloads and size queries require AWS read permissions for the recorded
+S3 objects or ECR images, through the standard AWS credential provider chain
+or Forge's `aws_credentials` configuration. Remote cache lists in configuration
+are not used to select locations for these commands. Returning an image
+reference needs no credentials; pulling it separately requires registry
+authentication. No credentials or local filesystem paths are included in
+the artifact manifest.

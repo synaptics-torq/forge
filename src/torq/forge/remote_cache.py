@@ -615,27 +615,34 @@ class RemoteCache(LocalCache):
         """Returns the compressed size reported by ECR, without pulling the image."""
         tag = f"{component.name}-{artifact_hash}"
         for location in self.ecr:
-            registry, repository = location.location.split("/", 1)
-            try:
-                details = self._get_ecr_client(location).describe_images(
-                    registryId=registry.split(".")[0],
-                    repositoryName=repository,
-                    imageIds=[{"imageTag": tag}],
-                )["imageDetails"]
-            except ClientError as error:
-                if error.response.get("Error", {}).get("Code") in (
-                    "ImageNotFoundException", "RepositoryNotFoundException"
-                ):
-                    continue
-                raise ComponentError(
-                    f"ECR lookup failed for {location.location}: {error}"
-                ) from error
-            except BotoCoreError as error:
-                raise ComponentError(
-                    f"ECR lookup failed for {location.location}: {error}"
-                ) from error
-            if details:
-                return int(details[0]["imageSizeInBytes"])
+            size = self.image_size_at(location, tag)
+            if size is not None:
+                return size
+        return None
+
+    def image_size_at(self, location: RemoteLocation, tag: str) -> int | None:
+        """Returns an ECR tag's compressed size without pulling the image."""
+        registry, repository = location.location.split("/", 1)
+        try:
+            details = self._get_ecr_client(location).describe_images(
+                registryId=registry.split(".")[0],
+                repositoryName=repository,
+                imageIds=[{"imageTag": tag}],
+            )["imageDetails"]
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") in (
+                "ImageNotFoundException", "RepositoryNotFoundException"
+            ):
+                return None
+            raise ComponentError(
+                f"ECR lookup failed for {location.location}: {error}"
+            ) from error
+        except BotoCoreError as error:
+            raise ComponentError(
+                f"ECR lookup failed for {location.location}: {error}"
+            ) from error
+        if details:
+            return int(details[0]["imageSizeInBytes"])
         return None
 
     def store(

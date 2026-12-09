@@ -27,6 +27,20 @@ def test_source_launcher_help(tmp_path: Path) -> None:
     assert "Build repository components" in result.stdout
 
 
+@pytest.mark.parametrize("argv", [
+    ["clean", "base"],
+    ["get-source-hash", "base"],
+    ["check-cache", "base"],
+    ["check", "--batch", "base"],
+    ["build", "--json-output", "output.json", "base"],
+    ["download-archive", "--manifest", "manifest.json", "--output", "file"],
+])
+def test_removed_commands_and_options_are_rejected(argv: list[str]) -> None:
+    with pytest.raises(SystemExit) as error:
+        components._parse_args(argv)
+    assert error.value.code == 2
+
+
 def test_workingtree_check_only_runs_for_build(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -83,7 +97,7 @@ def test_check_cache_batch_cli_reports_misses(
     monkeypatch.setattr(components, "REPO_ROOT", repo)
 
     assert components.main([
-        "--ignore-dirty", "check-cache", "--batch", "--cache-dir",
+        "--ignore-dirty", "check", "--cache-dir",
         str(tmp_path / "cache"), "app", "base",
     ]) == 0
     assert capsys.readouterr().out == "app\tmiss\nbase\tmiss\n"
@@ -98,7 +112,7 @@ def test_cache_json_output_is_written_to_file(
     output = tmp_path / "cache-results.json"
 
     assert components.main([
-        "--ignore-dirty", "check-cache", "--batch", "--json-output", str(output),
+        "--ignore-dirty", "check", "--artifact-manifest", str(output),
         "--cache-dir", str(tmp_path / "cache"), "app", "base",
     ]) == 0
 
@@ -142,8 +156,8 @@ def test_cache_pretty_summary_includes_all_descendants_and_reuses_results(
     summary = tmp_path / "summary.md"
     capsys.readouterr()
     assert components.main([
-        "check-cache", "--batch", "--cache-dir", str(cache),
-        "--pretty-summary", str(summary), "--json-output", str(output), "app",
+        "check", "--cache-dir", str(cache),
+        "--pretty-summary", str(summary), "--artifact-manifest", str(output), "app",
     ]) == 0
     assert json.loads(output.read_text()) == {"app": {"hit": False}}
     text = summary.read_text()
@@ -167,7 +181,7 @@ def test_cache_pretty_summary_includes_all_descendants_and_reuses_results(
 
 
 @pytest.mark.parametrize("hit", [False, True])
-def test_cache_pretty_summary_preserves_nonbatch_status(
+def test_cache_pretty_summary_reports_per_component_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str], hit: bool,
 ) -> None:
@@ -181,11 +195,11 @@ def test_cache_pretty_summary_preserves_nonbatch_status(
     summary = tmp_path / "summary.md"
     capsys.readouterr()
     assert components.main([
-        "check-cache", "--cache-dir", str(cache),
+        "check", "--cache-dir", str(cache),
         "--pretty-summary", str(summary), "app",
-    ]) == (0 if hit else 1)
+    ]) == 0
     status = "hit" if hit else "miss"
-    assert capsys.readouterr().out == f"{status}\n"
+    assert capsys.readouterr().out == f"app\t{status}\n"
     for name in ("app", "base"):
         assert f'["{name}<br/>{status}"]:::{status}' in summary.read_text()
 
@@ -223,7 +237,7 @@ def test_cache_pretty_summary_write_failure_is_reported(
     _create_repo(repo)
     monkeypatch.setattr(components, "REPO_ROOT", repo)
     assert components.main([
-        "check-cache", "--batch", "--cache-dir", str(tmp_path / "cache"),
+        "check", "--cache-dir", str(tmp_path / "cache"),
         "--pretty-summary", str(tmp_path), "app",
     ]) == 1
     assert "Unable to write pretty summary" in capsys.readouterr().err
@@ -238,7 +252,7 @@ def test_build_json_output_is_written_to_file(
     output = tmp_path / "build-results.json"
 
     assert components.main([
-        "--ignore-dirty", "build", "--json-output", str(output),
+        "--ignore-dirty", "build", "--artifact-manifest", str(output),
         "--cache-dir", str(tmp_path / "cache"), "app",
     ]) == 0
 
@@ -294,8 +308,8 @@ def test_fetch_action_handles_archives_and_plain_files(tmp_path: Path) -> None:
     assert (tmp_path / "extracted/unpacked").read_text() == "artifact content"
     assert (tmp_path / "files/result.bin").read_text() == "artifact content"
     recorded = calls.read_text().splitlines()
-    assert recorded[0:3] == ["download-archive", "--manifest", manifest]
-    assert recorded[6:9] == ["download-archive", "--manifest", manifest]
+    assert recorded[0:3] == ["download-archive", "--artifact-manifest", manifest]
+    assert recorded[6:9] == ["download-archive", "--artifact-manifest", manifest]
     assert list(temporary.iterdir()) == []
 
 

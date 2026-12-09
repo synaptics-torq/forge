@@ -539,11 +539,7 @@ def test_clean_removes_only_selected_component_cache(
     assert app_artifact.is_file()
     assert (cache / "metadata/app" / f"{built['app'].source_hash}.json").is_file()
 
-    monkeypatch.setattr(components, "REPO_ROOT", repo)
-    assert components.main(
-        ["--ignore-dirty", "clean", "--cache-dir", str(cache), "base"]
-    ) == 0
-    assert capsys.readouterr().out == "Cleaned cache for component: base\n"
+    project.clean(["base"])
 
     assert not (cache / "artifacts/base").exists()
     assert not (cache / "metadata/base").exists()

@@ -696,16 +696,18 @@ def test_manifest_docker_build_cache_and_dockerfile_invalidation(
         direct_lookup.setattr(project, "_resolve_dependencies", unexpected_dependencies)
         assert project.docker_image_for("image") == image_id
     monkeypatch.setattr(components, "REPO_ROOT", repo)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"image": project.describe(first)}))
     assert components.main(
         [
             "--ignore-dirty",
             "get-docker-image",
-            "--cache-dir",
-            str(tmp_path / "cache"),
+            "--artifact-manifest",
+            str(manifest),
             "image",
         ]
-    ) == 0
-    assert capsys.readouterr().out.strip() == image_id
+    ) == 1
+    assert "no remote Docker image" in capsys.readouterr().err
     assert json.loads(state.read_text())["images"][
         f"torq-components:{first.source_hash}"
     ] == (
@@ -732,12 +734,12 @@ def test_manifest_docker_build_cache_and_dockerfile_invalidation(
         [
             "--ignore-dirty",
             "get-docker-image",
-            "--cache-dir",
-            str(tmp_path / "cache"),
+            "--artifact-manifest",
+            str(manifest),
             "image",
         ]
     ) == 1
-    assert "not in the local cache" in capsys.readouterr().err
+    assert "no remote Docker image" in capsys.readouterr().err
     project.build(["image"])
     assert sum(
         call[0] == "build" for call in json.loads(state.read_text())["calls"]

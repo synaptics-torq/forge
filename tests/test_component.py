@@ -35,7 +35,7 @@ def test_check_validates_pinned_commit_without_artifact_cache(
         monkeypatch.setattr(components.LocalCache, method, unexpected_cache_lookup)
     monkeypatch.setattr(components.Project, "_build_component", unexpected_cache_lookup)
     monkeypatch.setattr(components, "REPO_ROOT", repo)
-    args = ["check", "--commit", original.commit, "--cache-dir", str(cache)]
+    args = ["check-components", "--commit", original.commit, "--cache-dir", str(cache)]
     assert components.main(args) == 0
     assert capsys.readouterr().out == (
         "app: valid\nbase: valid\n"
@@ -68,7 +68,7 @@ def test_check_reports_all_invalid_manifests_and_missing_sources(
     )
     _commit(repo, "declare multiple invalid manifests")
     monkeypatch.setattr(components, "REPO_ROOT", repo)
-    assert components.main(["check", "--cache-dir", str(tmp_path / "cache")]) == 1
+    assert components.main(["check-components", "--cache-dir", str(tmp_path / "cache")]) == 1
     output = capsys.readouterr()
     assert output.out == (
         "app: invalid\nbase: invalid\nimage: invalid\nvalid: valid\n"

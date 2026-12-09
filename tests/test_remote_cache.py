@@ -1,5 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
+import hashlib
 import json
 import pytest
 
@@ -30,7 +31,7 @@ def test_json_archives_can_be_downloaded_without_checkout(
     manifest = tmp_path / "results.json"
     cache_dir = tmp_path / "cache"
     assert components.main([
-        "build", "--cache-dir", str(cache_dir), "--json-output", str(manifest), "base",
+        "build", "--cache-dir", str(cache_dir), "--artifact-manifest", str(manifest), "base",
     ]) == 0
     built = json.loads(manifest.read_text())["base"]
     assert built["artifact_type"] == "archive"
@@ -44,8 +45,8 @@ def test_json_archives_can_be_downloaded_without_checkout(
     del remote_storage.objects[two_url]
     del remote_storage.objects[built["archive_locations"]["two"][1]]
     assert components.main([
-        "check-cache", "--batch", "--cache-dir", str(cache_dir),
-        "--json-output", str(manifest), "base",
+        "check", "--cache-dir", str(cache_dir),
+        "--artifact-manifest", str(manifest), "base",
     ]) == 0
     result = json.loads(manifest.read_text())["base"]
     assert result["archive_locations"]["two"] == []
@@ -56,20 +57,20 @@ def test_json_archives_can_be_downloaded_without_checkout(
     monkeypatch.chdir(tmp_path)
     output = tmp_path / "downloaded"
     assert components.main([
-        "download-archive", "--manifest", f"@{manifest}", "--output", str(output), "base:one",
+        "download-archive", "--artifact-manifest", f"@{manifest}", "--output", str(output), "base:one",
     ]) == 0
     assert output.read_bytes() == b"first"
     assert components.main([
-        "download-archive", "--manifest", f"@{manifest}", "--output", str(output), "base",
+        "download-archive", "--artifact-manifest", f"@{manifest}", "--output", str(output), "base",
     ]) == 1
     assert "select an artifact" in capsys.readouterr().err
     assert components.main([
-        "download-archive", "--manifest", f"@{manifest}", "--output", str(output), "base:two",
+        "download-archive", "--artifact-manifest", f"@{manifest}", "--output", str(output), "base:two",
     ]) == 1
     assert "no remote archive" in capsys.readouterr().err
     remote_storage.objects[result["archive_locations"]["one"][1]] = b"corrupt"
     assert components.main([
-        "download-archive", "--manifest", f"@{manifest}", "--output", str(output), "base:one",
+        "download-archive", "--artifact-manifest", f"@{manifest}", "--output", str(output), "base:one",
     ]) == 1
     assert "hash mismatch" in capsys.readouterr().err
     assert output.read_bytes() == b"first"
@@ -77,6 +78,7 @@ def test_json_archives_can_be_downloaded_without_checkout(
 
 def test_json_image_reference_without_checkout(
     tmp_path: Path, remote_storage, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     repo = tmp_path / "repo"
     _create_repo(repo)
@@ -101,18 +103,113 @@ def test_json_image_reference_without_checkout(
     })
     manifest = tmp_path / "results.json"
     assert components.main([
-        "check-cache", "--batch", "--cache-dir", str(cache_dir),
-        "--json-output", str(manifest), "image",
+        "check", "--cache-dir", str(cache_dir),
+        "--artifact-manifest", str(manifest), "image",
     ]) == 0
     result = json.loads(manifest.read_text())["image"]
     assert result["artifact_type"] == "docker_image"
     expected = f"123456789012.dkr.ecr.eu-west-1.amazonaws.com/images:image-{artifact_hash}"
     assert result["image"] == expected
     del remote_storage.images[expected]
+    monkeypatch.setattr(components, "REPO_ROOT", tmp_path)
+    monkeypatch.chdir(tmp_path)
+    capsys.readouterr()
+    remote_storage.calls.clear()
+    assert components.main([
+        "get-docker-image", "--artifact-manifest", str(manifest),
+    ]) == 0
+    assert capsys.readouterr().out == f"{expected}\n"
+    assert remote_storage.calls == []
     description = project.describe(components.ResolvedComponent(
         component, "a" * 64, {"image": artifact_hash},
     ))
     assert "image" not in description
+
+
+def test_manifest_sizes_query_recorded_locations_without_checkout(
+    tmp_path: Path, remote_storage, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    digest = "a" * 64
+    key = f"artifacts/base/{digest}"
+    remote_storage.objects[f"s3://second/{key}"] = b"x" * 2048
+    manifest = tmp_path / "manifest.json"
+    entries = {
+        "base": {
+            "hit": True, "artifact_type": "archive", "named_artifacts": True,
+            "artifact_hashes": {"one": digest},
+            "archive_locations": {"one": [f"s3://first/{key}", f"s3://second/{key}"]},
+        },
+        "image": {
+            "hit": True, "artifact_type": "docker_image", "named_artifacts": False,
+            "artifact_hashes": {"image": digest},
+            "image": f"123456789012.dkr.ecr.eu-west-1.amazonaws.com/images:image-{digest}",
+        },
+    }
+    manifest.write_text(json.dumps(entries))
+    monkeypatch.chdir(tmp_path)
+
+    def unexpected_project(*args, **kwargs):
+        pytest.fail("Manifest queries must not construct a Project")
+
+    def unexpected_run(*args, **kwargs):
+        pytest.fail("Manifest queries must not run Git or Docker")
+
+    def describe_images(**kwargs):
+        assert kwargs == {
+            "registryId": "123456789012", "repositoryName": "images",
+            "imageIds": [{"imageTag": f"image-{digest}"}],
+        }
+        return {"imageDetails": [{"imageSizeInBytes": 4096}]}
+
+    monkeypatch.setattr(components, "Project", unexpected_project)
+    monkeypatch.setattr(components, "_run", unexpected_run)
+    monkeypatch.setattr(
+        components.RemoteCache, "_get_ecr_client",
+        lambda self, location: SimpleNamespace(describe_images=describe_images),
+    )
+    args = ["get-artifact-size", "--artifact-manifest", str(manifest)]
+    assert components.main(args) == 0
+    assert capsys.readouterr().out == "base:one\t2048\nimage\t4096\n"
+    assert remote_storage.calls == [
+        ["s3", "head_object", f"s3://first/{key}"],
+        ["s3", "head_object", f"s3://second/{key}"],
+    ]
+    assert components.main([*args, "-H", "base"]) == 0
+    assert capsys.readouterr().out == "base:one\t2.0 KiB\n"
+    assert components.main([*args, "image:image"]) == 0
+    assert capsys.readouterr().out == "image\t4096\n"
+    del remote_storage.objects[f"s3://second/{key}"]
+    assert components.main([*args, "base:one"]) == 1
+    assert "no longer available" in capsys.readouterr().err
+
+
+def test_manifest_download_infers_single_named_artifact(
+    tmp_path: Path, remote_storage, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    content = b"archive contents"
+    digest = hashlib.sha256(content).hexdigest()
+    url = f"s3://bucket/artifacts/base/{digest}"
+    remote_storage.objects[url] = content
+    entry = {
+        "hit": True, "artifact_type": "archive", "named_artifacts": True,
+        "artifact_hashes": {"one": digest},
+        "archive_locations": {"one": [url]},
+    }
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps({"base": entry, "missing": {"hit": False}}))
+    output = tmp_path / "output"
+    monkeypatch.chdir(tmp_path)
+    args = [
+        "download-archive", "--artifact-manifest", str(manifest),
+        "--output", str(output),
+    ]
+    assert components.main(args) == 0
+    assert output.read_bytes() == content
+    manifest.write_text(json.dumps({"base": entry, "other": entry}))
+    assert components.main(args) == 1
+    assert "Multiple matching artifacts" in capsys.readouterr().err
 
 
 def test_manifest_commands_report_unavailable_or_invalid_results(
@@ -132,9 +229,17 @@ def test_manifest_commands_report_unavailable_or_invalid_results(
         ("download-archive", {"base": {
             **archive, "archive_locations": {"base": ["s3://bucket/unrelated"]},
         }}, "base", "Invalid archive location"),
+        ("get-artifact-size", {"base": {"hit": False}}, "base", "not available"),
+        ("get-docker-image", {"base": archive}, "base", "not a docker_image"),
+        ("get-docker-image", {"base": {
+            "hit": True, "artifact_type": "docker_image",
+        }}, "base", "no remote Docker image"),
+        ("get-docker-image", {"base": {
+            "hit": True, "artifact_type": "docker_image", "image": "local:tag",
+        }}, "base", "invalid remote Docker image"),
     ]
     for action, manifest, reference, error in cases:
-        args = [action, "--manifest", json.dumps(manifest)]
+        args = [action, "--artifact-manifest", json.dumps(manifest)]
         if action == "download-archive":
             args.extend(["--output", str(output)])
         assert components.main([*args, reference]) == 1
@@ -429,18 +534,14 @@ def test_queries_never_pull_images(monkeypatch: pytest.MonkeyPatch) -> None:
         def __init__(self, *args, **kwargs):
             project_options.update(kwargs)
 
-        def check_cache(self, names):
-            return True
-
-        def docker_image_for(self, name):
-            return "sha256:" + "0" * 64
+        def check_caches(self, names, **kwargs):
+            return {"base": None}
 
     monkeypatch.setattr(components, "Project", FakeProject)
     monkeypatch.setattr(components, "_check_workingtree", lambda: None)
 
-    for action in ("check-cache", "get-docker-image"):
-        assert components.main(["--ignore-dirty", action, "base"]) == 0
-        assert project_options["pull_images"] is False
+    assert components.main(["check", "base"]) == 0
+    assert project_options["pull_images"] is False
 
 
 def test_cache_configuration_home_and_environment_precedence(
