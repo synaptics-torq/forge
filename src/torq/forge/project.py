@@ -345,13 +345,13 @@ class Project:
                 source_hash = self.source_hash(component, dependency_hashes)
             artifact_hashes = (
                 self.cache.lookup_hashes(component, source_hash)
-                if hashes_only else self.cache.lookup(component, source_hash)
+                if hashes_only else self.cache.lookup_available(component, source_hash)
             )
         if (
             artifact_hashes is not None
             and not hashes_only
             and component.artifact_type == "docker_image"
-            and self._requires_local_image
+            and not isinstance(self.cache, RemoteCache)
             and not self._docker_image_exists(artifact_hashes[name])
         ):
             logger.info("Cached Docker image is missing from the local daemon: %s", name)
@@ -493,11 +493,24 @@ class Project:
         for reference, artifact_hash in dependency_hashes.items():
             dependency_component = resolved[_dependency_parts(reference)[0]].component
             if dependency_component.artifact_type == "docker_image":
+                if not self._docker_image_exists(artifact_hash):
+                    if (
+                        not isinstance(self.cache, RemoteCache)
+                        or not self.cache.pull_images
+                        or not self.cache._pull_image(dependency_component, artifact_hash)
+                    ):
+                        raise ComponentError(
+                            f"Dependency image is unavailable for {component.name}: {reference}"
+                        )
                 dependency_values[reference] = _local_image_tag(artifact_hash)
             else:
-                dependency_artifact = self.cache.artifact_path(
+                dependency_artifact = self.cache.fetch_artifact(
                     dependency_component, artifact_hash
                 )
+                if dependency_artifact is None:
+                    raise ComponentError(
+                        f"Dependency artifact is unavailable for {component.name}: {reference}"
+                    )
                 dependency_output = dependency_dir / reference
                 shutil.copyfile(dependency_artifact, dependency_output)
                 dependency_values[reference] = str(dependency_output)

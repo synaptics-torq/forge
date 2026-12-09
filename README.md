@@ -80,6 +80,10 @@ Builds use the selected commit, not uncommitted source edits. By default,
 `build` requires a clean working tree; `--ignore-dirty` bypasses that check but
 does not make uncommitted files part of the build.
 
+Cache checks verify that outputs exist locally or remotely without fetching their
+contents. Remote archive hashes and image digests are verified when an output is
+actually downloaded or pulled for a build.
+
 ## Installation
 
 Forge requires Python 3.12 or later and Git. Install Forge and its Python
@@ -134,8 +138,8 @@ Manifest-consuming commands do not use a checkout or these options:
 | `list` | Shared options | Print component names defined at the selected commit. |
 | `check-components` | Shared options | Validate all component manifests, declared source paths, submodules, and dependency artifact references. Does not build or consult artifact caches. |
 | `compare` | `OLD_COMMIT NEW_COMMIT`; `--cache-dir`, `--parameters` | Compare declared source paths and direct dependency source/output hashes between commits. Does not build or download artifacts. Output hashes can be `unknown` when unavailable in cache metadata and inputs differ; when all build inputs match, the output is marked `unchanged`. Statuses are colored in interactive terminals unless `NO_COLOR` is set. |
-| `build` | `COMPONENT...`; shared options; `--artifact-manifest FILE` | Build requested components and their dependencies, reusing cached results. Prints component/artifact labels and hashes, or writes an artifact manifest and prints a completion summary. Requires a clean working tree unless `--ignore-dirty` is set. |
-| `check` | `COMPONENT...`; shared options; `--pretty-summary FILE`, `--artifact-manifest FILE` | Check requested components and dependencies without building or pulling images. Prints one tab-delimited component/status line, or writes an artifact manifest and prints a summary with per-component statuses. Cache misses are results and do not cause a nonzero exit; errors still do. `--pretty-summary` writes a Markdown Mermaid dependency graph including transitive dependencies. |
+| `build` | `COMPONENT...`; shared options; `--artifact-manifest FILE` | Build requested components and their dependencies, reusing cached results and downloading only dependencies needed by builds. Prints component/artifact labels and hashes, or writes an artifact manifest and prints a completion summary. Requires a clean working tree unless `--ignore-dirty` is set. |
+| `check` | `COMPONENT...`; shared options; `--pretty-summary FILE`, `--artifact-manifest FILE` | Check requested components and dependencies without building, downloading artifacts, or pulling images. Prints one tab-delimited component/status line, or writes an artifact manifest and prints a summary with per-component statuses. Cache misses are results and do not cause a nonzero exit; errors still do. `--pretty-summary` writes a Markdown Mermaid dependency graph including transitive dependencies. |
 | `check-credentials` | Shared options; no component argument | Check read-only access to configured S3 buckets and ECR registries. Does not upload cache data or perform Docker login. |
 | `get-artifact-size` | `--artifact-manifest FILE`; optional `COMPONENT[:ARTIFACT]`; `-H`, `--human-readable` | Query the recorded S3/ECR locations and print tab-delimited artifact labels and sizes in bytes, or binary units with `-H`. Defaults to all artifacts; a component selector reports all its outputs. Does not download archives or pull images. |
 | `download-archive` | `--artifact-manifest FILE`; `--output FILE`; optional `COMPONENT[:ARTIFACT]` | Download a recorded S3 archive and verify its SHA-256 hash before replacing the output. Infers the selector only when the manifest contains exactly one available archive artifact. |
@@ -173,11 +177,8 @@ torq-forge compare OLD_COMMIT NEW_COMMIT
 
 ## Component manifests
 
-Each component has a YAML manifest at
-`build/components/COMPONENT/manifest.yml`. For example, see
-[`torq-host-build/manifest.yml`](components/torq-host-build/manifest.yml) and
-[`website/manifest.yml`](components/website/manifest.yml). Paths in manifests
-are repository-relative and must not escape the repository.
+Each component has a YAML manifest at `build/components/COMPONENT/manifest.yml`.
+Paths in manifests are repository-relative and must not escape the repository.
 
 Common fields:
 
@@ -240,8 +241,6 @@ aws_credentials:
   # aws_session_token: YOUR_SESSION_TOKEN
 ```
 
-Do not commit credentials. Prefer the AWS SDK's environment, profile, or role
-credentials where possible.
 
 ## Artifact manifest JSON
 
@@ -310,38 +309,3 @@ In this example, `compiler:wheel` can be downloaded, `compiler:tools` has no
 remote copy, and `website` cannot be consumed. A single unnamed archive instead
 has `named_artifacts: false` and uses its component name as the key in both
 `artifact_hashes` and `archive_locations`.
-
-### Consuming a manifest
-
-All three consumers accept `--artifact-manifest FILE` from any directory,
-without a Git checkout, component YAML, or the original cache configuration.
-Inline JSON objects and `@FILE` are also accepted, for integrations such as
-the fetch-artifacts GitHub action.
-
-```sh
-torq-forge get-artifact-size --artifact-manifest results.json compiler:wheel
-torq-forge download-archive --artifact-manifest results.json --output compiler.whl compiler:wheel
-torq-forge get-docker-image --artifact-manifest results.json build-image
-```
-
-`get-artifact-size` queries current remote sizes: S3 object byte lengths for
-archives and ECR compressed image sizes for Docker images. It does not sum
-sizes or use the local cache. Without a selector, it requires every manifest
-entry and artifact to be available remotely; use a selector to inspect a
-subset of a manifest containing misses or local-only outputs. All consumers
-exit nonzero for invalid selections or missing remote locations.
-
-Locations are a snapshot, not an availability guarantee. Size queries and
-downloads try recorded S3 locations in order if an object has disappeared.
-Downloads verify the recorded hash before atomically replacing the destination;
-a corrupt object causes an error and leaves any existing destination unchanged.
-`get-docker-image` simply returns the recorded reference, even if that image
-has since disappeared.
-
-Downloads and size queries require AWS read permissions for the recorded
-S3 objects or ECR images, through the standard AWS credential provider chain
-or Forge's `aws_credentials` configuration. Remote cache lists in configuration
-are not used to select locations for these commands. Returning an image
-reference needs no credentials; pulling it separately requires registry
-authentication. No credentials or local filesystem paths are included in
-the artifact manifest.

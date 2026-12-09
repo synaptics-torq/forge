@@ -116,6 +116,12 @@ class LocalCache:
         """Returns recorded output hashes without checking or fetching the outputs."""
         return self.metadata_hashes(component, source_hash)
 
+    def lookup_available(
+        self, component: Component, source_hash: SourceHash
+    ) -> dict[str, ArtifactHash] | None:
+        """Checks output availability without fetching artifacts."""
+        return self.lookup(component, source_hash)
+
     def artifact_size(
         self, component: Component, artifact_hash: ArtifactHash
     ) -> int | None:

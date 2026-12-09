@@ -547,6 +547,44 @@ class RemoteCache(LocalCache):
                 logger.warning("Remote cache output set is incomplete: %s", component.name)
         return None
 
+    def lookup_available(
+        self, component: Component, source_hash: SourceHash
+    ) -> dict[str, ArtifactHash] | None:
+        """Checks local and remote output availability without materializing outputs."""
+        with tempfile.TemporaryDirectory(prefix="torq-remote-cache-") as temporary:
+            staging = LocalCache(Path(temporary))
+            for location in [None, *self.s3]:
+                if location is None:
+                    hashes = self.metadata_hashes(component, source_hash)
+                else:
+                    metadata = staging.metadata_dir / component.name / f"{source_hash}.json"
+                    metadata.parent.mkdir(parents=True, exist_ok=True)
+                    if not self._download(
+                        location, f"metadata/{component.name}/{source_hash}.json", metadata
+                    ):
+                        continue
+                    hashes = staging.metadata_hashes(component, source_hash)
+                if hashes is None:
+                    continue
+                if component.artifact_type == "docker_image":
+                    artifact_hash = hashes[component.name]
+                    available = self.image_exists(artifact_hash) or (
+                        self._find_image(component, artifact_hash) is not None
+                    )
+                else:
+                    available = all(
+                        self.artifact_size(component, artifact_hash) is not None
+                        for artifact_hash in hashes.values()
+                    )
+                if available:
+                    if location is not None:
+                        super().store_metadata(component, source_hash, {
+                            name: (value, None) for name, value in hashes.items()
+                        })
+                    return hashes
+                logger.warning("Remote cache output set is incomplete: %s", component.name)
+        return None
+
     def lookup_hashes(
         self, component: Component, source_hash: SourceHash
     ) -> dict[str, ArtifactHash] | None:

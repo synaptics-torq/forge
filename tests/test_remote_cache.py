@@ -290,11 +290,112 @@ def test_remote_archive_build_fanout_and_hydration(
     assert writes == [
         call for call in remote_storage.calls if call[:2] == ["s3", "upload_file"]
     ]
+    # Explicitly fetch the dependency before checking offline.
+    assert fresh.artifact_path_for("base").read_bytes() == b"first"
     # Local hits do not need AWS, and clean remains local-only.
     remote_storage.failures.update(("readonly", "first", "second"))
     assert fresh.check_cache(["app"])
     fresh.clean(["app"])
     assert any("/metadata/app/" in key for key in remote_storage.objects)
+
+
+def test_check_and_cached_build_do_not_hydrate_archives(
+    tmp_path: Path, remote_storage, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    locations = [components._remote_location("rw:s3://cache", kind="s3")]
+    writer = components.Project(repo, tmp_path / "writer", "HEAD", s3_caches=locations)
+    built = writer.build(["app"])
+    reader = components.Project(repo, tmp_path / "reader", "HEAD", s3_caches=locations)
+
+    def unexpected_build(*args):
+        pytest.fail("A complete remote hit must not rebuild")
+
+    monkeypatch.setattr(reader, "_build_component", unexpected_build)
+    remote_storage.calls.clear()
+    assert reader.check_caches(["app"])["app"] is not None
+    assert reader.build(["app"])["app"].artifact_hash == built["app"].artifact_hash
+    assert not any(
+        call[:2] == ["s3", "download_file"] and "/artifacts/" in call[2]
+        for call in remote_storage.calls
+    )
+    assert not (tmp_path / "reader/artifacts").exists()
+
+
+def test_build_hydrates_only_selected_dependency_output(
+    tmp_path: Path, remote_storage,
+) -> None:
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    base = repo / "build/components/base"
+    manifest = base / "manifest.yml"
+    manifest.write_text(manifest.read_text().replace(
+        "artifact: base-output\n", "artifacts: {selected: base-output, other: other-output}\n"
+    ))
+    (base / "build.sh").write_text("printf first > base-output\nprintf other > other-output\n")
+    app = repo / "build/components/app"
+    manifest = app / "manifest.yml"
+    manifest.write_text(manifest.read_text().replace("- base\n", "- base:selected\n"))
+    (app / "build.sh").write_text(
+        'cat "$TORQ_COMPONENT_DEP_BASE_SELECTED" > app-output\n'
+    )
+    _commit(repo, "use named dependency")
+    locations = [components._remote_location("rw:s3://cache", kind="s3")]
+    writer = components.Project(repo, tmp_path / "writer", "HEAD", s3_caches=locations)
+    built = writer.build(["app"])
+    del remote_storage.objects[
+        f"s3://cache/metadata/app/{built['app'].source_hash}.json"
+    ]
+    reader = components.Project(repo, tmp_path / "reader", "HEAD", s3_caches=locations)
+    remote_storage.calls.clear()
+    assert reader.build(["app"])["app"].artifact_hash == built["app"].artifact_hash
+    downloads = [
+        call[2] for call in remote_storage.calls
+        if call[:2] == ["s3", "download_file"] and "/artifacts/" in call[2]
+    ]
+    assert downloads == [
+        f"s3://cache/artifacts/base/{built['base'].artifact_hashes['selected']}"
+    ]
+
+
+def test_image_hydrated_only_when_needed_by_build(
+    tmp_path: Path, remote_storage, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    image = repo / "build/components/image"
+    image.mkdir()
+    (image / "manifest.yml").write_text("type: docker_image\n")
+    app = repo / "build/components/app"
+    manifest = app / "manifest.yml"
+    manifest.write_text(manifest.read_text().replace("- base\n", "- image\n"))
+    (app / "build.sh").write_text(
+        'test -n "$TORQ_COMPONENT_DEP_IMAGE"\nprintf first > app-output\n'
+    )
+    _commit(repo, "use image dependency")
+    s3 = [components._remote_location("rw:s3://cache", kind="s3")]
+    ecr = [components._remote_location(
+        "rw:123456789012.dkr.ecr.eu-west-1.amazonaws.com/images", kind="ecr"
+    )]
+    writer = components.Project(repo, tmp_path / "writer", "HEAD", s3_caches=s3, ecr_caches=ecr)
+    component = writer.component("image")
+    source_hash = writer.source_hash_for("image")
+    assert source_hash is not None
+    artifact_hash = "b" * 64
+    writer.cache.store_source_hash(component, source_hash, publish=True)
+    writer.cache.store(component, source_hash, {"image": (artifact_hash, None)})
+    remote_storage.local_images.clear()
+    reader = components.Project(repo, tmp_path / "reader", "HEAD", s3_caches=s3, ecr_caches=ecr)
+    exists = lambda value: f"sha256:{value}" in remote_storage.local_images
+    monkeypatch.setattr(reader, "_docker_image_exists", exists)
+    monkeypatch.setattr(reader.cache, "image_exists", exists)
+    remote_storage.calls.clear()
+    assert reader.check_caches(["image"])["image"] is not None
+    assert reader.build(["image"])["image"].artifact_hash == artifact_hash
+    assert not any(call[:2] == ["docker", "pull"] for call in remote_storage.calls)
+    reader.build(["app"])
+    assert len([call for call in remote_storage.calls if call[:2] == ["docker", "pull"]]) == 1
 
 
 def test_remote_named_outputs_require_complete_verified_set(
@@ -316,6 +417,12 @@ def test_remote_named_outputs_require_complete_verified_set(
     reader = components.RemoteCache(tmp_path / "reader", [location], [], lambda _: False)
     second_key = f"s3://cache/artifacts/named/{outputs['two'][0]}"
     second = remote_storage.objects.pop(second_key)
+    remote_storage.calls.clear()
+    assert reader.lookup_available(component, source_hash) is None
+    assert not any(
+        call[:2] == ["s3", "download_file"] and "/artifacts/" in call[2]
+        for call in remote_storage.calls
+    )
     assert reader.lookup(component, source_hash) is None
     assert not (reader.metadata_dir / "named" / f"{source_hash}.json").exists()
     remote_storage.objects[second_key] = b"corrupt"
@@ -325,6 +432,21 @@ def test_remote_named_outputs_require_complete_verified_set(
     assert reader.lookup(component, source_hash) == {
         name: value[0] for name, value in outputs.items()
     }
+
+
+def test_dependency_hydration_verifies_downloaded_archive(
+    tmp_path: Path, remote_storage,
+) -> None:
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    locations = [components._remote_location("rw:s3://cache", kind="s3")]
+    writer = components.Project(repo, tmp_path / "writer", "HEAD", s3_caches=locations)
+    built = writer.build(["base"])["base"]
+    remote_storage.objects[f"s3://cache/artifacts/base/{built.artifact_hash}"] = b"corrupt"
+    reader = components.Project(repo, tmp_path / "reader", "HEAD", s3_caches=locations)
+    assert reader.check_caches(["base"])["base"] is not None
+    with pytest.raises(components.ComponentError, match="hash mismatch"):
+        reader.build(["app"])
 
 
 def test_remote_publication_errors_attempt_other_writers(
