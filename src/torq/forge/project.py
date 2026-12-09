@@ -1246,26 +1246,6 @@ class Project:
             sizes[label] = size
         return sizes
 
-    def artifact_path_from_manifest(
-        self, reference: str, manifest: dict[str, Any]
-    ) -> Path | None:
-        """Returns a file artifact selected by hash from a JSON manifest (see describe)."""
-        name, artifact = _dependency_parts(reference)
-        component = self.component(name)
-        if component.artifact_type == "docker_image":
-            raise ComponentError(f"Component {name} is a Docker image and has no artifact file")
-        if component.named_artifacts and ":" not in reference:
-            raise ComponentError(
-                f"Component {name}: select an artifact using component:artifact"
-            )
-        entry = manifest.get(name)
-        if not isinstance(entry, dict) or not entry.get("hit", False):
-            raise ComponentError(f"Component {name} is not available in the manifest")
-        artifact_hash = (entry.get("artifact_hashes") or {}).get(artifact)
-        if not isinstance(artifact_hash, str):
-            raise ComponentError(f"Component {name}: artifact {artifact} is not in the manifest")
-        return self.cache.fetch_artifact(component, artifact_hash)
-
     def docker_image_for(self, name: str) -> str | None:
         """Returns an image reference usable with docker, or None if it is not cached.
 

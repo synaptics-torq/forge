@@ -612,26 +612,10 @@ def test_named_artifacts_build_cache_and_dependency_selection(
         f"base:{name}\t{producer.source_hash}\t{producer.artifact_hashes[name]}"
         for name in ("selected", "other")
     ]
-    selected_path = project.cache.artifact_path(
-        producer.component, producer.artifact_hashes["selected"]
-    ).resolve()
-    assert components.main(
-        ["get-artifact-path", "--cache-dir", str(cache), "base:selected"]
-    ) == 0
-    assert capsys.readouterr().out == f"{selected_path}\n"
-    assert components.main(
-        ["get-artifact-path", "--cache-dir", str(cache), "base"]
-    ) == 1
-    assert "select an artifact" in capsys.readouterr().err
-
     project.cache.artifact_path(
         producer.component, producer.artifact_hashes["other"]
     ).unlink()
     assert not project.check_cache(["base"])
-    assert components.main(
-        ["get-artifact-path", "--cache-dir", str(cache), "base:other"]
-    ) == 1
-    assert "not in the local cache" in capsys.readouterr().err
     assert project.build(["base"])["base"].artifact_hashes == producer.artifact_hashes
 
     build = base / "build.sh"

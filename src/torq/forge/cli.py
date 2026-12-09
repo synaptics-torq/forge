@@ -157,12 +157,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     download_parser.add_argument("--manifest", required=True, help="JSON result or @file")
     download_parser.add_argument("--output", required=True, type=Path, help="Destination file")
     download_parser.add_argument("component", help="Component name or component:artifact")
-    image_name_parser = subparsers.add_parser(
-        "get-docker-image-name", help="Print a registry image reference from a JSON result"
-    )
-    image_name_parser.add_argument("--manifest", required=True, help="JSON result or @file")
-    image_name_parser.add_argument("component", help="Component name")
-
     list_parser = subparsers.add_parser("list", help="List components at a commit")
     _add_options(list_parser)
 
@@ -198,7 +192,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ("check-cache", "Check whether components and dependencies are cached"),
         ("check-credentials", "Check access to configured remote caches"),
         ("get-source-hash", "Print the source hash for a component"),
-        ("get-artifact-path", "Print the path to a cached file artifact"),
         ("get-docker-image", "Print a usable name (registry reference, local tag or ID) of a cached Docker image"),
         ("get-artifact-size", "Print artifact sizes in bytes from the local or remote cache without downloading"),
     ):
@@ -249,15 +242,6 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     "reference of Docker images) to PATH"
                 ),
             )
-        if action == "get-artifact-path":
-            action_parser.add_argument(
-                "--manifest",
-                help=(
-                    "JSON object, or @file containing one, as printed by --json-output; selects "
-                    "the artifact by the hash it lists instead of resolving the current "
-                    "commit's sources"
-                ),
-            )
         if action == "build":
             action_parser.add_argument(
                 "--json-output",
@@ -272,7 +256,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     "+"
                     if action
                     not in (
-                        "get-source-hash", "get-artifact-path", "get-docker-image",
+                        "get-source-hash", "get-docker-image",
                         "get-artifact-size",
                     )
                     else 1
@@ -280,7 +264,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 help=(
                     "Component name(s)"
                     if action not in (
-                        "get-artifact-path", "get-docker-image", "get-artifact-size",
+                        "get-docker-image", "get-artifact-size",
                     )
                     else (
                         "Component name"
@@ -340,13 +324,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "download-archive":
             _download_archive(args.component, _read_manifest(args.manifest), args.output)
             print(args.output.resolve())
-            return 0
-        if args.action == "get-docker-image-name":
-            entry = _manifest_entry(_read_manifest(args.manifest), args.component, "docker_image")
-            image = entry.get("image")
-            if not isinstance(image, str) or not image:
-                raise ComponentError(f"Component {args.component}: no remote Docker image available")
-            print(image)
             return 0
         s3_caches, ecr_caches, aws_credentials, sccache_environment = (
             _configured_cache_settings()
@@ -457,22 +434,6 @@ def main(argv: list[str] | None = None) -> int:
                 f"{len(results) - invalid} valid, {invalid} invalid"
             )
             return 1 if invalid else 0
-        elif args.action == "get-artifact-path":
-            if args.manifest:
-                manifest = _read_manifest(args.manifest)
-                artifact_path = project.artifact_path_from_manifest(
-                    args.components[0], manifest
-                )
-            else:
-                artifact_path = project.artifact_path_for(args.components[0])
-            if artifact_path is None:
-                print(
-                    f"Artifact {args.components[0]} and its dependencies "
-                    "are not in the local cache",
-                    file=sys.stderr,
-                )
-                return 1
-            print(artifact_path.resolve())
         elif args.action == "get-artifact-size":
             sizes = project.artifact_sizes_for(args.components[0])
             if sizes is None:

@@ -36,9 +36,6 @@ def test_workingtree_check_only_runs_for_build(
         def __init__(self, *args, **kwargs):
             pass
 
-        def artifact_path_for(self, reference):
-            return tmp_path / "artifact"
-
         def build(self, names):
             return {}
 
@@ -46,11 +43,6 @@ def test_workingtree_check_only_runs_for_build(
     monkeypatch.setattr(
         components, "_check_workingtree", lambda: checks.append("checked")
     )
-
-    assert components.main(
-        ["get-artifact-path", "--cache-dir", str(tmp_path / "cache"), "base"]
-    ) == 0
-    assert checks == []
 
     assert components.main(
         ["build", "--cache-dir", str(tmp_path / "cache"), "base"]

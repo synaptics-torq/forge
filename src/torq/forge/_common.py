@@ -39,7 +39,20 @@ SourceHash = str
 
 ArtifactHash = str
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+def _repository_root() -> Path:
+    """Returns the Git worktree containing the current invocation."""
+    result = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=Path.cwd(),
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode == 0:
+        return Path(result.stdout.strip()).resolve()
+    return Path.cwd().resolve()
+
+
+REPO_ROOT = _repository_root()
 
 COMPONENT_DIR = Path(__file__).resolve().parent / "components"
 

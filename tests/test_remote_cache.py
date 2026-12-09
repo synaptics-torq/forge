@@ -2,11 +2,8 @@ from pathlib import Path
 from types import SimpleNamespace
 import json
 import pytest
-import subprocess
-import sys
 
 from .support import (
-    SCRIPT,
     _commit,
     _create_repo,
     components,
@@ -111,13 +108,6 @@ def test_json_image_reference_without_checkout(
     assert result["artifact_type"] == "docker_image"
     expected = f"123456789012.dkr.ecr.eu-west-1.amazonaws.com/images:image-{artifact_hash}"
     assert result["image"] == expected
-    output = subprocess.run(
-        [sys.executable, str(SCRIPT), "get-docker-image-name",
-         "--manifest", f"@{manifest}", "image"],
-        cwd=tmp_path, capture_output=True, text=True,
-    )
-    assert output.returncode == 0, output.stderr
-    assert output.stdout.strip() == expected
     del remote_storage.images[expected]
     description = project.describe(components.ResolvedComponent(
         component, "a" * 64, {"image": artifact_hash},
@@ -139,10 +129,6 @@ def test_manifest_commands_report_unavailable_or_invalid_results(
         ("download-archive", {"base": {"hit": False}}, "base", "not available"),
         ("download-archive", {"base": archive}, "base", "no remote archive"),
         ("download-archive", {"base": archive}, "base:", "Invalid artifact reference"),
-        ("get-docker-image-name", {"base": archive}, "base", "not a docker_image"),
-        ("get-docker-image-name", {
-            "base": {"hit": True, "artifact_type": "docker_image"},
-        }, "base", "no remote Docker image"),
         ("download-archive", {"base": {
             **archive, "archive_locations": {"base": ["s3://bucket/unrelated"]},
         }}, "base", "Invalid archive location"),
@@ -153,10 +139,6 @@ def test_manifest_commands_report_unavailable_or_invalid_results(
             args.extend(["--output", str(output)])
         assert components.main([*args, reference]) == 1
         assert error in capsys.readouterr().err
-    assert components.main([
-        "get-docker-image-name", "--manifest", f"@{tmp_path / 'missing'}", "base",
-    ]) == 1
-    assert "Unable to read manifest" in capsys.readouterr().err
     assert not output.exists()
 
 

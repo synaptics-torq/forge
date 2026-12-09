@@ -2,12 +2,26 @@ from pathlib import Path
 import subprocess
 import pytest
 
+from torq.forge import _common
+
 from .support import (
     _commit,
     _create_repo,
     _git,
     components,
 )
+
+
+def test_repository_root_uses_git_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "root"
+    _create_repo(root)
+    nested = root / "nested"
+    nested.mkdir()
+    monkeypatch.chdir(nested)
+
+    assert _common._repository_root() == root
 
 
 @pytest.mark.parametrize("include_nested", [False, True])

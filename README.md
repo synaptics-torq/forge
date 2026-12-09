@@ -105,11 +105,9 @@ These options are shared by commands unless noted:
 | `check-cache` | `COMPONENT...`; shared options; `--batch`, `--pretty-summary FILE`, `--json-output FILE` | Check requested components and dependencies without building. Normally prints `hit` or `miss` and exits nonzero on a miss. `--batch` prints one tab-delimited component/status line and treats misses as results, not command failures. `--pretty-summary` writes a Markdown Mermaid dependency graph. `--json-output` requires `--batch` and writes each component's hit status and hashes. |
 | `check-credentials` | Shared options; no component argument | Check read-only access to configured S3 buckets and ECR registries. Does not upload cache data or perform Docker login. |
 | `get-source-hash` | `COMPONENT`; shared options | Print the source hash, resolving dependency artifacts as needed. |
-| `get-artifact-path` | `COMPONENT[:ARTIFACT]`; shared options; `--manifest JSON` | Print the local path of a cached file artifact. For a multi-artifact component, select an artifact by name. `--manifest` accepts JSON or `@FILE` containing JSON from a prior `--json-output`; it resolves the artifact by that recorded hash. |
 | `get-docker-image` | `COMPONENT`; shared options | Print a usable registry reference, local tag, or image ID for a cached Docker image. Does not pull the image. |
 | `get-artifact-size` | `COMPONENT[:ARTIFACT]`; shared options; `-H`, `--human-readable` | Print cached artifact sizes in bytes, or binary units with `-H`. A component name reports all its artifacts. Remote sizes can be queried without downloading artifacts. |
 | `download-archive` | `COMPONENT[:ARTIFACT]`; `--manifest JSON`; `--output FILE` | Without a checkout, download a recorded S3 archive to a file and verify its SHA-256 hash. |
-| `get-docker-image-name` | `COMPONENT`; `--manifest JSON` | Without a checkout, print the recorded ECR image reference. Does not pull the image. |
 
 `COMPONENT[:ARTIFACT]` selects an output from a component that declares named
 artifacts. A plain component name is sufficient for single-artifact components.
@@ -127,12 +125,8 @@ torq-forge build --commit 0123456789abcdef torq-host-build
 # Check several components and produce machine-readable cache results.
 torq-forge check-cache --batch --json-output /tmp/cache.json torq-host-build website
 
-# Locate a named artifact using hashes from a previous JSON result.
-torq-forge get-artifact-path --manifest @/tmp/cache.json torq-host-build:torq-compiler-wheel
-
 # Use the result from any directory, without a source checkout.
 torq-forge download-archive --manifest @/tmp/cache.json --output /tmp/compiler.whl torq-host-build:torq-compiler-wheel
-torq-forge get-docker-image-name --manifest @/tmp/cache.json toolchain-image
 
 # Compare component inputs between two commits.
 torq-forge compare OLD_COMMIT NEW_COMMIT
@@ -224,10 +218,8 @@ check, so `download-archive` tries recorded locations in order and verifies the
 downloaded bytes against the recorded hash before replacing the output file.
 
 The JSON can be passed as `--manifest @FILE` (or inline as `--manifest JSON`)
-to `download-archive` and `get-docker-image-name` from any directory, without
+to `download-archive` from any directory, without
 a Git checkout or the original cache configuration. Downloading requires AWS
 credentials with S3 read access through the standard AWS credential provider
 chain, or Forge's `aws_credentials` configuration. Pulling an ECR image
 requires appropriate registry authentication. No credentials are included in
-the results. `get-artifact-path --manifest @FILE` still requires a checkout
-and locates an artifact by its recorded hash rather than recalculating it.
