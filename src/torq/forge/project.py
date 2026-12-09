@@ -1043,6 +1043,154 @@ class Project:
             _write_pretty_summary(pretty_summary, graph, results)
         return {name: results[name] for name in names}
 
+    def resolve_manifest(
+        self, names: list[str], *, build: bool, pretty_summary: Path | None = None,
+    ) -> dict[str, ResolvedComponent | None]:
+        """Reports each component independently and builds only requested misses."""
+        graph: dict[str, Component] = {}
+        parents: dict[str, set[str]] = {}
+        order: list[str] = []
+        visiting: list[str] = []
+
+        def visit(name: str) -> None:
+            if name in visiting:
+                raise ComponentError(
+                    f"Component dependency cycle: {' -> '.join([*visiting, name])}"
+                )
+            if name in graph:
+                return
+            component = self.component(name)
+            graph[name] = component
+            visiting.append(name)
+            for reference in component.dependencies:
+                producer = self._dependency_component(component, reference, {})
+                parents.setdefault(producer.name, set()).add(name)
+                visit(producer.name)
+            visiting.pop()
+            order.append(name)
+
+        for name in names:
+            visit(name)
+
+        metadata: dict[str, ResolvedComponent | None] = {}
+        available: set[str] = set()
+        invalidated: set[str] = set()
+        pending = set(names)
+
+        def invalidate_parents(name: str) -> None:
+            # A rebuild can change output hashes even at the same commit.
+            todo = list(parents.get(name, ()))
+            seen: set[str] = set()
+            while todo:
+                parent = todo.pop()
+                if parent in seen:
+                    continue
+                seen.add(parent)
+                invalidated.add(parent)
+                metadata.pop(parent, None)
+                available.discard(parent)
+                if parent in names:
+                    pending.add(parent)
+                todo.extend(parents.get(parent, ()))
+
+        def hashes_for(name: str) -> ResolvedComponent | None:
+            if name in metadata:
+                return metadata[name]
+            component = graph[name]
+            source_hash = (
+                None if name in invalidated else self.cache.lookup_source_hash(component)
+            )
+            if source_hash is None:
+                dependency_hashes: dict[str, ArtifactHash] = {}
+                for reference in component.dependencies:
+                    dependency, artifact = _dependency_parts(reference)
+                    result = hashes_for(dependency)
+                    if result is None:
+                        metadata[name] = None
+                        return None
+                    dependency_hashes[reference] = result.artifact_hashes[artifact]
+                source_hash = self.source_hash(component, dependency_hashes)
+            hashes = self.cache.lookup_hashes(component, source_hash)
+            if hashes is None:
+                metadata[name] = None
+                return None
+            result = ResolvedComponent(component, source_hash, hashes)
+            metadata[name] = result
+            invalidated.discard(name)
+            return result
+
+        def check(name: str) -> ResolvedComponent | None:
+            result = hashes_for(name)
+            if result is None:
+                return None
+            if name in available:
+                return result
+            hashes = self.cache.lookup_available(result.component, result.source_hash)
+            if (
+                hashes is not None
+                and result.component.artifact_type == "docker_image"
+                and not isinstance(self.cache, RemoteCache)
+                and not self._docker_image_exists(hashes[name])
+            ):
+                hashes = None
+            if hashes is None:
+                return None
+            result = ResolvedComponent(result.component, result.source_hash, hashes)
+            metadata[name] = result
+            available.add(name)
+            return result
+
+        def ensure(name: str) -> ResolvedComponent:
+            result = check(name)
+            if result is not None:
+                return result
+            component = graph[name]
+            # A later dependency may rebuild an input of an earlier dependency.
+            while True:
+                dependencies: dict[str, ResolvedComponent] = {}
+                for reference in component.dependencies:
+                    dependency, _ = _dependency_parts(reference)
+                    dependencies[dependency] = ensure(dependency)
+                if all(metadata.get(key) == value for key, value in dependencies.items()):
+                    break
+            dependency_hashes = {
+                reference: dependencies[_dependency_parts(reference)[0]].artifact_hashes[
+                    _dependency_parts(reference)[1]
+                ]
+                for reference in component.dependencies
+            }
+            source_hash = self.source_hash(component, dependency_hashes)
+            invalidated.discard(name)
+            metadata.pop(name, None)
+            available.discard(name)
+            result = check(name)
+            if result is not None:
+                return result
+            hashes = self._build_component(component, source_hash, dependency_hashes, dependencies)
+            result = ResolvedComponent(component, source_hash, hashes)
+            metadata[name] = result
+            available.add(name)
+            invalidate_parents(name)
+            return result
+
+        if build:
+            while pending:
+                name = next(name for name in order if name in pending)
+                pending.remove(name)
+                ensure(name)
+            available.clear()
+
+        results = {name: check(name) for name in graph}
+        if build:
+            missing = [name for name in names if results[name] is None]
+            if missing:
+                raise ComponentError(
+                    f"Requested build outputs are no longer available: {', '.join(missing)}"
+                )
+        if pretty_summary is not None:
+            _write_pretty_summary(pretty_summary, graph, results)
+        return results
+
     def describe(self, result: ResolvedComponent) -> dict[str, Any]:
         """Describes a resolved component for JSON output."""
         description: dict[str, Any] = {

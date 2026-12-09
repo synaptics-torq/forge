@@ -159,7 +159,10 @@ def test_cache_pretty_summary_includes_all_descendants_and_reuses_results(
         "check", "--cache-dir", str(cache),
         "--pretty-summary", str(summary), "--artifact-manifest", str(output), "app",
     ]) == 0
-    assert json.loads(output.read_text()) == {"app": {"hit": False}}
+    manifest = json.loads(output.read_text())
+    assert {name: entry["hit"] for name, entry in manifest.items()} == {
+        "app": False, "extra": False, "leaf": False, "base": True,
+    }
     text = summary.read_text()
     assert text.startswith("\nCache status: 1 hit, 3 misses across 4 components.\n")
     assert "Cache status: 1 hit, 3 misses across 4 components.\n" in text

@@ -323,6 +323,232 @@ def test_check_and_cached_build_do_not_hydrate_archives(
     assert not (tmp_path / "reader/artifacts").exists()
 
 
+@pytest.mark.parametrize("action", ["check", "build"])
+@pytest.mark.parametrize("app_index_missing", [False, True])
+def test_manifest_reports_requested_hit_when_dependency_output_is_missing(
+    tmp_path: Path, remote_storage, monkeypatch: pytest.MonkeyPatch,
+    action: str, app_index_missing: bool,
+) -> None:
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    location = components._remote_location("rw:s3://cache", kind="s3")
+    writer = components.Project(repo, tmp_path / "writer", "HEAD", s3_caches=[location])
+    built = writer.build(["app"])
+    del remote_storage.objects[f"s3://cache/artifacts/base/{built['base'].artifact_hash}"]
+    if app_index_missing:
+        del remote_storage.objects[f"s3://cache/{writer.cache.source_id_key(writer.component('app'))}"]
+    config = tmp_path / "config.yml"
+    config.write_text("s3_caches: [rw:s3://cache]\n")
+    monkeypatch.setenv("TORQ_FORGE_CONFIG", str(config))
+    monkeypatch.setattr(components, "REPO_ROOT", repo)
+    output = tmp_path / "manifest.json"
+    summary = tmp_path / "summary.md"
+    remote_storage.calls.clear()
+    args = [
+        action, "--cache-dir", str(tmp_path / "reader"),
+        "--artifact-manifest", str(output), "app",
+    ]
+    if action == "check":
+        args.extend(["--pretty-summary", str(summary)])
+    assert components.main(args) == 0
+    result = json.loads(output.read_text())
+    assert result["app"]["hit"] is True
+    assert result["app"]["artifact_hashes"]["app"] == built["app"].artifact_hash
+    assert result["base"] == {"hit": False}
+    assert not any(call[:2] == ["s3", "upload_file"] for call in remote_storage.calls)
+    assert not any(
+        call[:2] == ["s3", "download_file"] and "/artifacts/" in call[2]
+        for call in remote_storage.calls
+    )
+    if action == "check":
+        assert '["app<br/>hit"]:::hit' in summary.read_text()
+        assert '["base<br/>miss"]:::miss' in summary.read_text()
+
+
+@pytest.mark.parametrize("action", ["check", "build"])
+def test_manifest_uses_requested_index_without_dependency_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str,
+) -> None:
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    cache = tmp_path / "cache"
+    writer = components.Project(repo, cache, "HEAD")
+    built = writer.build(["app"])
+    writer.clean(["base"])
+    monkeypatch.setattr(components, "REPO_ROOT", repo)
+    output = tmp_path / "manifest.json"
+    assert components.main([
+        action, "--cache-dir", str(cache), "--artifact-manifest", str(output), "app",
+    ]) == 0
+    result = json.loads(output.read_text())
+    assert result["app"]["artifact_hashes"]["app"] == built["app"].artifact_hash
+    assert result["base"] == {"hit": False}
+    assert not (cache / "artifacts/base").exists()
+
+
+@pytest.mark.parametrize("action", ["check", "build"])
+def test_manifest_checks_each_explicitly_requested_component(
+    tmp_path: Path, remote_storage, monkeypatch: pytest.MonkeyPatch, action: str,
+) -> None:
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    location = components._remote_location("rw:s3://cache", kind="s3")
+    writer = components.Project(repo, tmp_path / "writer", "HEAD", s3_caches=[location])
+    built = writer.build(["app"])
+    del remote_storage.objects[f"s3://cache/artifacts/base/{built['base'].artifact_hash}"]
+    config = tmp_path / "config.yml"
+    config.write_text("s3_caches: [rw:s3://cache]\n")
+    monkeypatch.setenv("TORQ_FORGE_CONFIG", str(config))
+    monkeypatch.setattr(components, "REPO_ROOT", repo)
+    output = tmp_path / "manifest.json"
+    assert components.main([
+        action, "--cache-dir", str(tmp_path / "reader"),
+        "--artifact-manifest", str(output), "app", "base",
+    ]) == 0
+    result = json.loads(output.read_text())
+    assert result["app"]["hit"] is True
+    assert result["base"]["hit"] is (action == "build")
+
+
+@pytest.mark.parametrize("action", ["check", "build"])
+def test_manifest_checks_requested_outputs_not_just_metadata(
+    tmp_path: Path, remote_storage, monkeypatch: pytest.MonkeyPatch, action: str,
+) -> None:
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    location = components._remote_location("rw:s3://cache", kind="s3")
+    writer = components.Project(repo, tmp_path / "writer", "HEAD", s3_caches=[location])
+    built = writer.build(["app"])
+    del remote_storage.objects[f"s3://cache/artifacts/app/{built['app'].artifact_hash}"]
+    config = tmp_path / "config.yml"
+    config.write_text("s3_caches: [rw:s3://cache]\n")
+    monkeypatch.setenv("TORQ_FORGE_CONFIG", str(config))
+    monkeypatch.setattr(components, "REPO_ROOT", repo)
+    output = tmp_path / "manifest.json"
+    assert components.main([
+        action, "--cache-dir", str(tmp_path / "reader"),
+        "--artifact-manifest", str(output), "app",
+    ]) == 0
+    result = json.loads(output.read_text())
+    assert result["app"]["hit"] is (action == "build")
+    assert result["base"]["hit"] is True
+
+
+@pytest.mark.parametrize("second", ["base", "other"])
+def test_manifest_build_rechecks_requested_components_after_dependency_rebuild(
+    tmp_path: Path, remote_storage, monkeypatch: pytest.MonkeyPatch, second: str,
+) -> None:
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    base = repo / "build/components/base"
+    (base / "manifest.yml").write_text(
+        (base / "manifest.yml").read_text() + "passthrough_environment: [DYNAMIC]\n"
+    )
+    (base / "build.sh").write_text('printf "%s" "$DYNAMIC" > base-output\n')
+    other = repo / "build/components/other"
+    other.mkdir()
+    (other / "manifest.yml").write_text(
+        "type: archive\nartifact: other-output\n"
+        "docker_image: {type: hub, tag: ubuntu:24.04}\n"
+        "dependencies: [base]\n"
+    )
+    (other / "build.sh").write_text('cat "$TORQ_COMPONENT_DEP_BASE" > other-output\n')
+    _commit(repo, "use a shared dependency")
+    location = components._remote_location("rw:s3://cache", kind="s3")
+    monkeypatch.setenv("DYNAMIC", "old")
+    writer = components.Project(repo, tmp_path / "writer", "HEAD", s3_caches=[location])
+    built = writer.build(["app"])
+    del remote_storage.objects[f"s3://cache/artifacts/base/{built['base'].artifact_hash}"]
+    monkeypatch.setenv("DYNAMIC", "new")
+    config = tmp_path / "config.yml"
+    config.write_text("s3_caches: [rw:s3://cache]\n")
+    monkeypatch.setenv("TORQ_FORGE_CONFIG", str(config))
+    monkeypatch.setattr(components, "REPO_ROOT", repo)
+    output = tmp_path / "manifest.json"
+    assert components.main([
+        "build", "--cache-dir", str(tmp_path / "reader"),
+        "--artifact-manifest", str(output), "app", second,
+    ]) == 0
+    result = json.loads(output.read_text())
+    expected_hash = hashlib.sha256(b"new").hexdigest()
+    assert result["base"]["artifact_hashes"]["base"] == expected_hash
+    assert result["app"]["artifact_hashes"]["app"] == expected_hash
+    assert result["app"]["source_hash"] != built["app"].source_hash
+    assert result[second]["hit"] is True
+
+
+def test_manifest_checks_all_named_outputs_without_downloading(
+    tmp_path: Path, remote_storage, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    base = repo / "build/components/base"
+    manifest = base / "manifest.yml"
+    manifest.write_text(manifest.read_text().replace(
+        "artifact: base-output\n", "artifacts: {one: base-output, two: other-output}\n"
+    ))
+    (base / "build.sh").write_text("printf one > base-output\nprintf two > other-output\n")
+    _commit(repo, "add outputs")
+    location = components._remote_location("rw:s3://cache", kind="s3")
+    writer = components.Project(repo, tmp_path / "writer", "HEAD", s3_caches=[location])
+    built = writer.build(["base"])["base"]
+    del remote_storage.objects[f"s3://cache/artifacts/base/{built.artifact_hashes['two']}"]
+    config = tmp_path / "config.yml"
+    config.write_text("s3_caches: [rw:s3://cache]\n")
+    monkeypatch.setenv("TORQ_FORGE_CONFIG", str(config))
+    monkeypatch.setattr(components, "REPO_ROOT", repo)
+    output = tmp_path / "manifest.json"
+    remote_storage.calls.clear()
+    assert components.main([
+        "check", "--cache-dir", str(tmp_path / "reader"),
+        "--artifact-manifest", str(output), "base",
+    ]) == 0
+    assert json.loads(output.read_text()) == {"base": {"hit": False}}
+    assert not any(
+        call[:2] == ["s3", "download_file"] and "/artifacts/" in call[2]
+        for call in remote_storage.calls
+    )
+
+
+def test_manifest_checks_requested_image_availability(
+    tmp_path: Path, remote_storage, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    image = repo / "build/components/image"
+    image.mkdir()
+    (image / "manifest.yml").write_text("type: docker_image\n")
+    _commit(repo, "add image")
+    s3 = [components._remote_location("rw:s3://cache", kind="s3")]
+    ecr = [components._remote_location(
+        "rw:123456789012.dkr.ecr.eu-west-1.amazonaws.com/images", kind="ecr"
+    )]
+    writer = components.Project(repo, tmp_path / "writer", "HEAD", s3_caches=s3, ecr_caches=ecr)
+    component = writer.component("image")
+    source_hash = writer.source_hash_for("image")
+    assert source_hash is not None
+    writer.cache.store_source_hash(component, source_hash, publish=True)
+    writer.cache.store(component, source_hash, {"image": ("b" * 64, None)})
+    config = tmp_path / "config.yml"
+    config.write_text(
+        "s3_caches: [rw:s3://cache]\n"
+        "ecr_caches: [rw:123456789012.dkr.ecr.eu-west-1.amazonaws.com/images]\n"
+    )
+    monkeypatch.setenv("TORQ_FORGE_CONFIG", str(config))
+    monkeypatch.setattr(components, "REPO_ROOT", repo)
+    output = tmp_path / "manifest.json"
+    args = [
+        "check", "--cache-dir", str(tmp_path / "reader"),
+        "--artifact-manifest", str(output), "image",
+    ]
+    assert components.main(args) == 0
+    assert json.loads(output.read_text())["image"]["hit"] is True
+    remote_storage.images.clear()
+    assert components.main(args) == 0
+    assert json.loads(output.read_text()) == {"image": {"hit": False}}
+    assert not any(call[:2] == ["docker", "pull"] for call in remote_storage.calls)
+
+
 def test_build_hydrates_only_selected_dependency_output(
     tmp_path: Path, remote_storage,
 ) -> None:

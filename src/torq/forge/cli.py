@@ -442,25 +442,27 @@ def main(argv: list[str] | None = None) -> int:
             )
             return 1 if invalid else 0
         elif args.action == "build":
-            built = project.build(args.components)
             if args.artifact_manifest:
+                results = project.resolve_manifest(args.components, build=True)
                 _write_json_output(args.artifact_manifest, {
-                    name: project.describe(result) for name, result in built.items()
+                    name: {"hit": False} if result is None else project.describe(result)
+                    for name, result in results.items()
                 })
                 print(
-                    f"Build complete: {len(built)} component(s) "
-                    f"({', '.join(built)}); artifact manifest written to {args.artifact_manifest}"
+                    f"Build complete: {len(results)} component(s) "
+                    f"({', '.join(results)}); artifact manifest written to {args.artifact_manifest}"
                 )
                 return 0
+            built = project.build(args.components)
             for name, result in built.items():
                 for artifact in result.component.artifact_names:
                     label = f"{name}:{artifact}" if result.component.named_artifacts else name
                     print(f"{label}\t{result.source_hash}\t{result.artifact_hashes[artifact]}")
         elif args.action == "check":
-            results = project.check_caches(
-                args.components, pretty_summary=args.pretty_summary,
-            )
             if args.artifact_manifest:
+                results = project.resolve_manifest(
+                    args.components, build=False, pretty_summary=args.pretty_summary,
+                )
                 output = {
                     name: {"hit": False} if result is None else project.describe(result)
                     for name, result in results.items()
@@ -476,6 +478,9 @@ def main(argv: list[str] | None = None) -> int:
                 for name, result in results.items():
                     print(f"{name}: {'hit' if result is not None else 'miss'}")
             else:
+                results = project.check_caches(
+                    args.components, pretty_summary=args.pretty_summary,
+                )
                 for name, result in results.items():
                     print(f"{name}\t{'hit' if result is not None else 'miss'}")
             return 0

@@ -62,8 +62,9 @@ The tool is normally used as follows:
    manifests and source tree. Component manifests live in
    `build/components/`, one directory per component.
 2. Forge resolves each requested component's dependencies, including a selected
-   artifact when a dependency has multiple outputs. It processes dependencies
-   before their consumers.
+   artifact when a dependency has multiple outputs. When producing an artifact
+   manifest, it can reuse a requested component without rebuilding unavailable
+   dependencies; dependencies are built when needed for a requested build.
 3. It computes a source hash from the component directory, declared source paths,
    dependency artifact hashes, and any supplied build parameters. A matching
    cached result is reused.
@@ -139,7 +140,7 @@ Manifest-consuming commands do not use a checkout or these options:
 | `check-components` | Shared options | Validate all component manifests, declared source paths, submodules, and dependency artifact references. Does not build or consult artifact caches. |
 | `compare` | `OLD_COMMIT NEW_COMMIT`; `--cache-dir`, `--parameters` | Compare declared source paths and direct dependency source/output hashes between commits. Does not build or download artifacts. Output hashes can be `unknown` when unavailable in cache metadata and inputs differ; when all build inputs match, the output is marked `unchanged`. Statuses are colored in interactive terminals unless `NO_COLOR` is set. |
 | `build` | `COMPONENT...`; shared options; `--artifact-manifest FILE` | Build requested components and their dependencies, reusing cached results and downloading only dependencies needed by builds. Prints component/artifact labels and hashes, or writes an artifact manifest and prints a completion summary. Requires a clean working tree unless `--ignore-dirty` is set. |
-| `check` | `COMPONENT...`; shared options; `--pretty-summary FILE`, `--artifact-manifest FILE` | Check requested components and dependencies without building, downloading artifacts, or pulling images. Prints one tab-delimited component/status line, or writes an artifact manifest and prints a summary with per-component statuses. Cache misses are results and do not cause a nonzero exit; errors still do. `--pretty-summary` writes a Markdown Mermaid dependency graph including transitive dependencies. |
+| `check` | `COMPONENT...`; shared options; `--pretty-summary FILE`, `--artifact-manifest FILE` | Check requested components and dependencies without building, downloading artifacts, or pulling images. Prints one tab-delimited component/status line, or writes an artifact manifest and prints a summary with per-component statuses. Manifest checks report each component independently; without a manifest, an unavailable dependency also makes its consumer a miss. Cache misses are results and do not cause a nonzero exit; errors still do. `--pretty-summary` writes a Markdown Mermaid dependency graph including transitive dependencies. |
 | `check-credentials` | Shared options; no component argument | Check read-only access to configured S3 buckets and ECR registries. Does not upload cache data or perform Docker login. |
 | `get-artifact-size` | `--artifact-manifest FILE`; optional `COMPONENT[:ARTIFACT]`; `-H`, `--human-readable` | Query the recorded S3/ECR locations and print tab-delimited artifact labels and sizes in bytes, or binary units with `-H`. Defaults to all artifacts; a component selector reports all its outputs. Does not download archives or pull images. |
 | `download-archive` | `--artifact-manifest FILE`; `--output FILE`; optional `COMPONENT[:ARTIFACT]` | Download a recorded S3 archive and verify its SHA-256 hash before replacing the output. Infers the selector only when the manifest contains exactly one available archive artifact. |
@@ -255,12 +256,11 @@ aws_credentials:
 a UTF-8 JSON object keyed by component name. This is a result manifest, not
 the YAML component definition. There is no enclosing metadata or version field.
 
-- `build` includes requested components and dependencies resolved during the
-  build. Every entry is a hit, including newly built components.
-- `check` includes only explicitly requested components, although it checks
-  their dependencies too. A dependency miss also makes its consumer a miss.
-  The optional pretty summary includes the full dependency graph but does
-  not add dependency entries to the JSON.
+- Both commands include requested components and their transitive dependencies.
+  Each entry reports its own output availability; a dependency miss does not
+  make a cached consumer a miss. `build` rebuilds requested misses and any
+  dependencies needed for those builds, but may report other dependencies as misses.
+- The optional pretty summary reports the same independent statuses as the JSON.
 - A miss is exactly `{"hit": false}`; no hashes or locations are known.
   Inspect `hit` in the JSON rather than the exit status to detect misses.
 
@@ -268,7 +268,7 @@ the YAML component definition. There is no enclosing metadata or version field.
 
 | Field | JSON type | Meaning |
 | --- | --- | --- |
-| `hit` | boolean | Required on every entry. `true` means Forge resolved the component and its dependencies from a build or cache. It does **not** guarantee remote availability. |
+| `hit` | boolean | Required on every entry. `true` means every output is available in a local or remote cache. It does **not** guarantee remote availability. |
 | `source_hash` | string | Present on hits. A 64-character lowercase hexadecimal hash identifying build inputs: declared sources, dependency artifact hashes, and parameters. It is not the Git commit ID or the output hash. |
 | `artifact_type` | string | Present on hits: `archive` or `docker_image`. |
 | `named_artifacts` | boolean | Present on hits. `true` for the YAML `artifacts` mapping; `false` for a single `artifact` or Docker image. Determines artifact keys and selector syntax. |
