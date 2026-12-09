@@ -188,8 +188,8 @@ Common fields:
 | `artifact` | For an archive component with one output, the repository-relative path where `build.sh` must create it. Use either this or `artifacts`. |
 | `artifacts` | For an archive component with named outputs, a non-empty mapping of artifact names to output paths. |
 | `dependencies` | List of component names or `component:artifact` references. A dependency on a multi-artifact component must select its artifact. |
-| `sources` | Additional repository paths whose Git contents affect the source hash. The component directory itself is included automatically. |
-| `submodules` | Submodule paths required during source checking and build. List enclosing submodules as well as nested ones. |
+| `sources` | Additional repository paths available to Docker builds and included in the source hash. The component directory itself is included automatically. |
+| `submodules` | Submodules to check out for declared sources. List enclosing submodules as well as nested ones; listing a submodule does not itself add its contents to `sources`. |
 | `runner` | Run `build.sh` natively on Linux (`ubuntu-24.04`) or macOS (`macos-26`) instead of in a Docker image. |
 | `docker_image` | For an archive component, its build image: `{type: hub, tag: IMAGE}` for a registry image, or `{type: component, name: COMPONENT}` for a Docker-image component built by Forge. |
 | `dockerfile` | For a `docker_image` component, the Dockerfile path. Forge builds it from declared sources and dependency artifacts. |
@@ -213,6 +213,13 @@ For reproducible builds, declare all source paths and dependencies that affect
 the output. A change to a declared source, selected submodule commit, dependency
 artifact, or build parameter changes the source hash and therefore invalidates
 the corresponding cache entry.
+
+Dockerfile contexts and containerized build scripts receive only the component
+directory, declared `sources`, and declared dependency artifacts. Git metadata
+and undeclared checkout files are not included. Native runners still use the
+full checkout. Base images, configured secrets and environment variables, caches,
+and network access are separate inputs and are not restricted by this source
+isolation.
 
 ## Cache configuration
 

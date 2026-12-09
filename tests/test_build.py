@@ -1,5 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
+import hashlib
 import json
 import os
 import pytest
@@ -40,6 +41,69 @@ def test_build_runs_in_hub_docker_image(
     run_call = next(call for call in recorded["calls"] if call[0] == "run")
     assert "--user=0:0" in run_call
     assert "--entrypoint=" in run_call
+
+
+def test_container_script_sees_only_declared_repository_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _install_fake_docker(tmp_path, monkeypatch, {})
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    base = repo / "build/components/base"
+    (base / "manifest.yml").write_text(
+        (base / "manifest.yml").read_text() + "sources: [inputs/selected.txt]\n"
+    )
+    (base / "build.sh").write_text(
+        "set -eu\n"
+        "test -f build/components/base/manifest.yml\n"
+        "test -f inputs/selected.txt\n"
+        "test ! -e inputs/other.txt\n"
+        "test ! -e build/components/app/manifest.yml\n"
+        "test ! -e build/components/base/undeclared-link\n"
+        "test ! -e .git\n"
+        "cat inputs/selected.txt > base-output\n"
+    )
+    (repo / "inputs").mkdir()
+    (repo / "inputs/selected.txt").write_text("selected\n")
+    (repo / "inputs/other.txt").write_text("undeclared\n")
+    (base / "undeclared-link").symlink_to("../../../inputs/other.txt")
+    _commit(repo, "add declared and undeclared inputs")
+    project = components.Project(repo, tmp_path / "cache", "HEAD")
+    result = project.build(["base"])["base"]
+    assert project.cache.artifact_path(result.component, result.artifact_hash).read_text() == "selected\n"
+    run_call = next(call for call in json.loads(state.read_text())["calls"] if call[0] == "run")
+    assert not any(str(project.objects.module_dir) in arg for arg in run_call)
+
+
+def test_docker_build_does_not_reuse_unrestricted_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    project = components.Project(repo, tmp_path / "cache", "HEAD")
+    component = project.component("base")
+    inputs = project.source_inputs(component, {})
+    del inputs["docker_inputs"]
+    old_hash = hashlib.sha256(
+        json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    output = tmp_path / "old-output"
+    output.write_text("unrestricted\n")
+    project.cache.store(component, old_hash, {
+        "base": (components._file_hash(output), output),
+    })
+    old_variant = hashlib.sha256(json.dumps(
+        {"version": 2, "parameters": project.source_parameters(component)},
+        sort_keys=True, separators=(",", ":"),
+    ).encode()).hexdigest()
+    old_key = f"source-ids/base/{project.commit}/{old_variant}.json"
+    with monkeypatch.context() as old_index:
+        old_index.setattr(project.cache, "source_id_key", lambda _: old_key)
+        project.cache.store_source_hash(component, old_hash)
+
+    result = project.build(["base"])["base"]
+    assert result.source_hash != old_hash
+    assert project.cache.artifact_path(component, result.artifact_hash).read_text() == "first"
 
 
 def test_sccache_environment_is_not_passed_or_hashed(
@@ -136,7 +200,10 @@ def test_sccache_build_lifecycle(
     assert [call["command"] for call in calls] == expected_commands
     environment = calls[0]["environment"]
     worktree = next((tmp_path / "cache/worktrees").glob("*/checkout"))
-    assert environment["SCCACHE_BASEDIRS"] == str(worktree)
+    if native:
+        assert environment["SCCACHE_BASEDIRS"] == str(worktree)
+    else:
+        assert Path(environment["SCCACHE_BASEDIRS"]).name == "source"
     assert environment["SCCACHE_MULTILEVEL_CHAIN"] == "disk,s3"
     assert Path(environment["SCCACHE_DIR"]) == tmp_path / "cache/sccache"
     assert Path(environment["SCCACHE_DIR"]).is_dir()
@@ -599,9 +666,11 @@ def test_docker_image_component_build_context(
         "build_args:\n  MODE: release\n"
         "secrets:\n  github_token: GITHUB_TOKEN\n"
         "submodules:\n  - vendor/fixture\n"
+        "sources:\n  - selected.txt\n"
     )
     (image / "Dockerfile").write_text("FROM scratch\n")
     (repo / "tracked.txt").write_text("committed\n")
+    (repo / "selected.txt").write_text("selected\n")
     _commit(repo, "add self-contained Docker image component")
     project = components.Project(repo, tmp_path / "cache", "HEAD")
     component = project.component(name)
@@ -616,8 +685,10 @@ def test_docker_image_component_build_context(
         assert path.is_dir()
     scratch = tmp_path / "scratch"
     scratch.mkdir()
+    staged = scratch / "source"
+    project._stage_sources(component, repo, staged)
     output_image = "torq-components:test"
-    digest = project._build_docker_image(component, output_image, repo, scratch, {})
+    digest = project._build_docker_image(component, output_image, staged, scratch, {})
 
     recorded = json.loads(state.read_text())
     build_call = next(call for call in recorded["calls"] if call[0] == "build")
@@ -632,11 +703,12 @@ def test_docker_image_component_build_context(
     )
     assert "test-token" not in " ".join(build_call)
     files = recorded["build_files"]
-    assert files["tracked.txt"] == "committed\n"
+    assert files["selected.txt"] == "selected\n"
+    assert "tracked.txt" not in files
     assert "untracked.txt" not in files
     assert not any(".git" in Path(path).parts for path in files)
     for submodule in component.submodules:
-        assert f"{submodule}/build/components/base/manifest.yml" in files
+        assert not any(path.startswith(f"{submodule}/") for path in files)
 
 
 def test_docker_image_build_context_includes_archive_dependencies(
@@ -655,9 +727,12 @@ def test_docker_image_build_context_includes_archive_dependencies(
     artifact.write_text("archive bytes\n")
     scratch = tmp_path / "scratch"
     scratch.mkdir()
+    component = project.component("image")
+    staged = scratch / "source"
+    project._stage_sources(component, repo, staged)
 
     project._build_docker_image(
-        project.component("image"), "torq-components:test", repo, scratch,
+        component, "torq-components:test", staged, scratch,
         {"toolchain": artifact, "bundle:part": artifact},
     )
 

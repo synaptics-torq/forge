@@ -25,7 +25,7 @@ class LocalCache:
         """Keys a source ID by pinned commit and inputs not determined by that commit."""
         variant = hashlib.sha256(json.dumps(
             {
-                "version": 2,
+                "version": 3,
                 "parameters": component.project.source_parameters(component),
             },
             sort_keys=True, separators=(",", ":"),

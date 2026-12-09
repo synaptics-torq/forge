@@ -1,4 +1,6 @@
 from pathlib import Path
+import json
+import os
 import subprocess
 import pytest
 
@@ -60,16 +62,17 @@ def test_only_declared_submodules_are_checked_out(
         # Listing the child first must still initialize its parent first.
         manifest += "  - vendor/parent/deps/wanted\n"
     manifest += "  - vendor/parent\n"
+    manifest += "sources:\n  - vendor/parent/.gitmodules\n"
     if include_nested:
-        manifest += "sources:\n  - vendor/parent/deps/wanted/build/components/base\n"
+        manifest += "  - vendor/parent/deps/wanted/history.txt\n"
     (base / "manifest.yml").write_text(manifest)
     (base / "build.sh").write_text(
         'set -e\n'
         'test -f vendor/parent/.gitmodules\n'
-        'test "$(git -C vendor/parent rev-list --count HEAD)" = 1\n'
+        'test ! -e vendor/parent/.git\n'
         'test ! -e vendor/parent/deps/unlisted/.git\n'
-        'if test -f vendor/parent/deps/wanted/.git; then\n'
-        '    test "$(git -C vendor/parent/deps/wanted rev-list --count HEAD)" = 1\n'
+        'test ! -e vendor/parent/deps/wanted/.git\n'
+        'if test -f vendor/parent/deps/wanted/history.txt; then\n'
         '    test "$(cat vendor/parent/deps/wanted/history.txt)" = pinned\n'
         '    printf present > base-output\n'
         'else\n'
@@ -85,6 +88,10 @@ def test_only_declared_submodules_are_checked_out(
     )
     assert artifact.read_text() == ("present" if include_nested else "absent")
     assert project.source_hash_for("base") == resolved.source_hash
+    worktree = next((tmp_path / "cache/worktrees").glob("*/checkout"))
+    assert (worktree / "vendor/parent/.git").is_file()
+    assert not (worktree / "vendor/parent/deps/unlisted/.git").exists()
+    assert (worktree / "vendor/parent/deps/wanted/.git").is_file() == include_nested
 
 
 def test_submodule_hash_only_tracks_listed_sources(
@@ -132,6 +139,36 @@ def test_submodule_hash_only_tracks_listed_sources(
     assert original.source_hash_for("base") == source_hash
     original.compare(selected)
     assert "vendor/source/selected.txt: changed" in capsys.readouterr().out
+
+
+def test_dockerfile_context_limits_submodule_to_declared_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+    root = tmp_path / "root"
+    submodule = tmp_path / "submodule"
+    _create_repo(root)
+    _create_repo(submodule)
+    (submodule / "selected.txt").write_text("selected\n")
+    (submodule / "unlisted.txt").write_text("unlisted\n")
+    _commit(submodule, "add inputs")
+    _git(root, "submodule", "add", submodule.as_uri(), "vendor/source")
+    image = root / "build/components/image"
+    image.mkdir()
+    (image / "manifest.yml").write_text(
+        "type: docker_image\n"
+        "dockerfile: build/components/image/Dockerfile\n"
+        "submodules: [vendor/source]\n"
+        "sources: [vendor/source/selected.txt]\n"
+    )
+    (image / "Dockerfile").write_text("FROM scratch\n")
+    _commit(root, "add image")
+    project = components.Project(root, tmp_path / "cache", "HEAD")
+    project.build(["image"])
+    files = json.loads(Path(os.environ["FAKE_DOCKER_STATE"]).read_text())["build_files"]
+    assert files["vendor/source/selected.txt"] == "selected\n"
+    assert "vendor/source/unlisted.txt" not in files
+    assert not any(".git" in Path(path).parts for path in files)
 
 
 def test_submodule_hash_fetches_only_listed_path_objects(

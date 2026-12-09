@@ -152,6 +152,8 @@ class Project:
                 [reference, value] for reference, value in sorted(dependency_hashes.items())
             ],
         }
+        if not component.runner:
+            payload["docker_inputs"] = "declared-only-v1"
         if component.submodules:
             payload["submodule_checkout"] = "explicit"
         if component.parameters:
@@ -478,15 +480,49 @@ class Project:
             shutil.rmtree(target)
             removed.add(checkout)
 
+    def _source_paths(self, component: Component) -> list[str]:
+        """Returns non-overlapping declared paths, including the component directory."""
+        selected: list[str] = []
+        for path in sorted({component.path, *component.sources}):
+            if not any(path.startswith(parent + "/") for parent in selected):
+                selected.append(path)
+        return selected
+
+    def _stage_sources(self, component: Component, checkout: Path, destination: Path) -> None:
+        """Copies declared checkout inputs without exposing Git metadata."""
+        destination.mkdir(parents=True)
+        for relative in self._source_paths(component):
+            source = checkout / relative
+            target = destination / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.is_symlink():
+                target.symlink_to(os.readlink(source))
+            elif source.is_dir():
+                shutil.copytree(
+                    source, target, symlinks=True,
+                    ignore=shutil.ignore_patterns(".git"),
+                )
+            elif source.is_file():
+                shutil.copy2(source, target)
+            else:
+                raise ComponentError(
+                    f"Component {component.name}: declared source is missing: {relative}"
+                )
+
     def _load_dependencies(
         self,
         component: Component,
         dependency_hashes: dict[str, ArtifactHash],
         worktree: Path,
         resolved: dict[str, ResolvedComponent],
+        *,
+        dependency_root: Path | None = None,
     ) -> tuple[dict[str, str], list[Path]]:
         """Makes dependency outputs available and returns values and mounted files."""
-        dependency_dir = worktree / ".component-dependencies" / component.name
+        dependency_dir = (
+            dependency_root if dependency_root is not None
+            else worktree / ".component-dependencies" / component.name
+        )
         dependency_dir.mkdir(parents=True, exist_ok=True)
         dependency_values: dict[str, str] = {}
         read_only_paths: list[Path] = []
@@ -566,9 +602,17 @@ class Project:
         ):
             with _timed(f"{component.name}: prepare worktree"):
                 self._prepare_worktree(component, worktree, component.submodules)
+                scratch_dir = Path(temp_dir)
+                if not component.runner:
+                    staged_worktree = scratch_dir / "source"
+                    self._stage_sources(component, worktree, staged_worktree)
+                    worktree = staged_worktree
             with _timed(f"{component.name}: load dependencies"):
                 dependency_values, dependency_read_only_paths = self._load_dependencies(
-                    component, dependency_hashes, worktree, resolved
+                    component, dependency_hashes, worktree, resolved,
+                    dependency_root=(
+                        scratch_dir / "dependencies" if not component.runner else None
+                    ),
                 )
             environment = {
                 "TORQ_COMPONENT": component.name,
@@ -592,7 +636,6 @@ class Project:
                 environment[key] = path
             image = self._build_image_reference(component, dependency_hashes, resolved)
             component_dir = worktree / component.path
-            scratch_dir = Path(temp_dir)
             run = partial(
                 self._run_script,
                 component,
@@ -673,7 +716,7 @@ class Project:
         scratch_dir: Path,
         dependency_files: dict[str, Path],
     ) -> ArtifactHash:
-        """Builds an image from tracked sources and declared submodule checkouts.
+        """Builds an image from staged declared sources.
 
         The archive dependencies are copied to docker-artifacts/<reference>.tar.gz in the
         build context, with ':' in the reference replaced by '_'.
@@ -681,27 +724,14 @@ class Project:
         if component.dockerfile is None:
             raise ComponentError(f"Component {component.name} does not declare dockerfile")
         context_path = scratch_dir / "context.tar"
-        with context_path.open("wb") as context:
-            _run(
-                ["git", "archive", "--format=tar", self.commit],
-                cwd=worktree,
-                stdout=context,
-            )
-        submodule_path = scratch_dir / "submodule.tar"
-        for submodule in sorted(set(component.submodules)):
-            with submodule_path.open("wb") as context:
-                _run(
-                    [
-                        "git",
-                        "archive",
-                        "--format=tar",
-                        f"--prefix={submodule}/",
-                        "HEAD",
-                    ],
-                    cwd=worktree / submodule,
-                    stdout=context,
-                )
-            _run(["tar", "--concatenate", f"--file={context_path}", str(submodule_path)])
+        def normalize(member: tarfile.TarInfo) -> tarfile.TarInfo:
+            member.uid = member.gid = member.mtime = 0
+            member.uname = member.gname = ""
+            return member
+
+        with tarfile.open(context_path, "w") as context:
+            for path in self._source_paths(component):
+                context.add(worktree / path, arcname=path, filter=normalize)
 
         if dependency_files:
             staging_dir = scratch_dir / "dependency-context"
@@ -838,13 +868,10 @@ class Project:
 
         home = scratch_dir / "home"
         home.mkdir(exist_ok=True)
-        # Mount paths at identical locations so paths in the environment and
-        # the worktree's .git links stay valid inside the container.
+        # Mount paths at identical locations so paths in the environment stay valid.
         mounts = [worktree, scratch_dir]
         if component.sccache:
             mounts.append(sccache_dir)
-        if self.objects.module_dir is not None:
-            mounts.append(self.objects.module_dir)
         container_name = f"torq-forge-{uuid.uuid4().hex}"
         command = [
             "docker",
