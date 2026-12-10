@@ -547,7 +547,8 @@ class Project:
                     raise ComponentError(
                         f"Dependency artifact is unavailable for {component.name}: {reference}"
                     )
-                dependency_output = dependency_dir / reference
+                # Docker's --volume syntax reserves ':'; '=' cannot occur in names.
+                dependency_output = dependency_dir / reference.replace(":", "=")
                 shutil.copyfile(dependency_artifact, dependency_output)
                 dependency_values[reference] = str(dependency_output)
                 read_only_paths.append(dependency_output)

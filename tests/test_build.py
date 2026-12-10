@@ -43,6 +43,48 @@ def test_build_runs_in_hub_docker_image(
     assert "--entrypoint=" in run_call
 
 
+def test_named_dependency_artifacts_have_valid_read_only_docker_mounts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = _install_fake_docker(tmp_path, monkeypatch, {})
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    base = repo / "build/components/base"
+    (base / "manifest.yml").write_text(
+        "type: archive\nartifacts:\n  selected: base-output\n  other: other-output\n"
+        "docker_image:\n  type: hub\n  tag: ubuntu:24.04\n"
+    )
+    (base / "build.sh").write_text(
+        "set -eu\nprintf selected > base-output\nprintf other > other-output\n"
+    )
+    app = repo / "build/components/app"
+    (app / "manifest.yml").write_text(
+        "type: archive\nartifact: app-output\n"
+        "docker_image:\n  type: hub\n  tag: ubuntu:24.04\n"
+        "dependencies:\n  - base:selected\n  - base:other\n"
+    )
+    (app / "build.sh").write_text(
+        'set -eu\ncat "$TORQ_COMPONENT_DEP_BASE_SELECTED" '
+        '"$TORQ_COMPONENT_DEP_BASE_OTHER" > app-output\n'
+    )
+    _commit(repo, "use named dependencies")
+
+    project = components.Project(repo, tmp_path / "cache", "HEAD")
+    result = project.build(["app"])["app"]
+    assert project.cache.artifact_path(result.component, result.artifact_hash).read_text() == (
+        "selectedother"
+    )
+    run_call = [call for call in json.loads(state.read_text())["calls"] if call[0] == "run"][-1]
+    paths = [
+        next(arg.split("=", 2)[2] for arg in run_call if arg.startswith(f"--env={key}="))
+        for key in ("TORQ_COMPONENT_DEP_BASE_SELECTED", "TORQ_COMPONENT_DEP_BASE_OTHER")
+    ]
+    assert len(set(paths)) == 2
+    for path in paths:
+        assert ":" not in path
+        assert f"--volume={path}:{path}:ro" in run_call
+
+
 def test_container_script_sees_only_declared_repository_inputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
