@@ -1,3 +1,7 @@
+> [!WARNING]
+> This tool is experimental and built solely for use in Torq CI. It is published
+> so that Torq builds can be reproduced, and is not recommended for general use.
+
 # torq-forge
 
 `torq-forge` is a tool for setting up build environments and managing build
