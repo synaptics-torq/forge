@@ -91,7 +91,7 @@ actually downloaded or pulled for a build.
 
 ## Installation
 
-Forge requires Python 3.12 or later and Git. Install Forge and its Python
+Forge requires Python 3.10 or later and Git. Install Forge and its Python
 dependencies from this directory:
 
 ```sh
