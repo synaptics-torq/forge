@@ -287,6 +287,7 @@ elif command == "load":
     images[image_id] = image_id
 elif command == "run":
     environment = {"PATH": os.environ["PATH"]}
+    volumes = {}
     while args[0].startswith("-"):
         option = args.pop(0)
         if option.startswith("--env="):
@@ -296,11 +297,26 @@ elif command == "run":
             environment[key] = value
         elif option.startswith("--workdir="):
             workdir = option.removeprefix("--workdir=")
+        elif option.startswith("--volume="):
+            host, target = option.removeprefix("--volume=").split(":")[:2]
+            volumes[target] = host
     state["run_images"].append(args.pop(0))
-    state.setdefault("run_environments", []).append(environment)
+    state.setdefault("run_environments", []).append(dict(environment))
+
+    # The container runs on the host: move paths under the mount points back to the host.
+    def on_host(value):
+        for target in sorted(volumes, key=len, reverse=True):
+            if value == target:
+                return volumes[target]
+            value = value.replace(target + "/", volumes[target] + "/")
+        return value
+
     if args[:2] == ["bash", "-c"] and args[3] == "torq-forge-user":
         args = args[6:]
-    status = subprocess.run(args, cwd=workdir, env=environment).returncode
+    environment = {key: on_host(value) for key, value in environment.items()}
+    status = subprocess.run(
+        [on_host(arg) for arg in args], cwd=on_host(workdir), env=environment
+    ).returncode
 state_path.write_text(json.dumps(state))
 sys.exit(status)
 '''

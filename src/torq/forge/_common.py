@@ -60,6 +60,13 @@ DEFAULT_CACHE_DIR = Path.home() / ".cache" / "torq_components"
 
 logger = logging.getLogger("components")
 
+# A Docker build sees its scratch directory here and its sources in CONTAINER_WORKTREE, whatever
+# temporary directory holds them on the host. Paths that compilers and linkers write into outputs
+# (debug information, __FILE__, RPATH) are then the same in every build, so the same sources give
+# the same outputs.
+CONTAINER_SCRATCH_DIR = Path("/torq-forge")
+CONTAINER_WORKTREE = CONTAINER_SCRATCH_DIR / "source"
+
 CONTAINER_BUILD_SCRIPT = """\
 set -euo pipefail
 uid=$1

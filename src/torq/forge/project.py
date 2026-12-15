@@ -21,9 +21,10 @@ from typing import Any, BinaryIO
 
 
 from ._common import (
-    ArtifactHash, ComponentError, CONTAINER_BUILD_SCRIPT, SCCACHE_BUILD_SCRIPT,
-    SourceHash, _dependency_parts, _file_hash, _image_config_digest, _is_name,
-    _local_image_tag, _run, _terminal_status, _timed, _validate_relative_path, logger,
+    ArtifactHash, ComponentError, CONTAINER_BUILD_SCRIPT, CONTAINER_SCRATCH_DIR,
+    CONTAINER_WORKTREE, SCCACHE_BUILD_SCRIPT, SourceHash, _dependency_parts, _file_hash,
+    _image_config_digest, _is_name, _local_image_tag, _run, _terminal_status, _timed,
+    _validate_relative_path, logger,
 )
 from .cache import LocalCache
 from .component import Component
@@ -869,10 +870,12 @@ class Project:
 
         home = scratch_dir / "home"
         home.mkdir(exist_ok=True)
-        # Mount paths at identical locations so paths in the environment stay valid.
-        mounts = [worktree, scratch_dir]
+        # The sources and the scratch directory are mounted at fixed paths (see
+        # CONTAINER_SCRATCH_DIR). Other paths are mounted at identical locations.
+        mounts = {scratch_dir: CONTAINER_SCRATCH_DIR, worktree: CONTAINER_WORKTREE}
         if component.sccache:
-            mounts.append(sccache_dir)
+            mounts[sccache_dir] = sccache_dir
+        container = partial(_container_value, mounts=mounts)
         container_name = f"torq-forge-{uuid.uuid4().hex}"
         command = [
             "docker",
@@ -881,16 +884,19 @@ class Project:
             f"--name={container_name}",
             "--entrypoint=",
             "--user=0:0",
-            f"--workdir={worktree}",
-            *(f"--volume={path}:{path}" for path in mounts),
-            *(f"--volume={path}:{path}:ro" for path in read_only_paths),
-            f"--env=HOME={home}",
-            *(f"--env={key}={value}" for key, value in sorted(environment.items())),
+            f"--workdir={CONTAINER_WORKTREE}",
+            *(f"--volume={path}:{target}" for path, target in mounts.items()),
+            *(f"--volume={path}:{container(path)}:ro" for path in read_only_paths),
+            f"--env=HOME={container(home)}",
+            *(
+                f"--env={key}={container(value)}"
+                for key, value in sorted(environment.items())
+            ),
             *(f"--env={key}" for key in sorted(secret_environment)),
             image,
             "bash", "-c", CONTAINER_BUILD_SCRIPT, "torq-forge-user",
             str(os.getuid()), str(os.getgid()),
-            *command,
+            *(container(argument) for argument in command),
         ]
         try:
             _run(command, env={**os.environ, **secret_environment}, show_output=True)
@@ -1456,6 +1462,20 @@ class Project:
         if reference is not None:
             return reference
         return _local_image_tag(hashes[name])
+
+
+def _container_value(value: str | Path, *, mounts: dict[Path, Path]) -> str:
+    """
+    Returns *value* as a Docker build sees it: host paths under a directory of *mounts* are moved
+    to its mount point, also inside text such as the JSON of TORQ_COMPONENT_DEPENDENCIES.
+    """
+    value = str(value)
+    # Longest first, so that a mount inside another mount takes precedence.
+    for host, target in sorted(mounts.items(), key=lambda mount: len(str(mount[0])), reverse=True):
+        if value == str(host):
+            return str(target)
+        value = value.replace(f"{host}/", f"{target}/")
+    return value
 
 
 def _write_pretty_summary(
