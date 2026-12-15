@@ -81,8 +81,48 @@ def test_named_dependency_artifacts_have_valid_read_only_docker_mounts(
     ]
     assert len(set(paths)) == 2
     for path in paths:
-        assert ":" not in path
-        assert f"--volume={path}:{path}:ro" in run_call
+        assert path.startswith(f"{components.CONTAINER_SCRATCH_DIR}/dependencies/")
+        volume = next(arg for arg in run_call if arg.endswith(f":{path}:ro"))
+        assert volume.count(":") == 2
+
+
+def test_docker_builds_see_fixed_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    Docker builds see their sources, scratch directory and dependencies at fixed paths, so that
+    paths written into outputs don't depend on the host's temporary directory.
+    """
+    state = _install_fake_docker(tmp_path, monkeypatch, {})
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    project = components.Project(repo, tmp_path / "cache", "HEAD")
+    result = project.build(["app"])["app"]
+    assert project.cache.artifact_path(result.component, result.artifact_hash).read_text() == (
+        "first"
+    )
+
+    recorded = json.loads(state.read_text())
+    run_calls = [call for call in recorded["calls"] if call[0] == "run"]
+    assert len(run_calls) == 2
+    for run_call in run_calls:
+        scratch_volume = next(
+            arg for arg in run_call if arg.endswith(f":{components.CONTAINER_SCRATCH_DIR}")
+        )
+        scratch_dir = scratch_volume.removeprefix("--volume=").split(":")[0]
+        assert Path(scratch_dir).name.startswith("torq-")
+        assert f"--workdir={components.CONTAINER_WORKTREE}" in run_call
+        assert not any(
+            scratch_dir in arg for arg in run_call if not arg.startswith("--volume=")
+        )
+    environment = recorded["run_environments"][-1]
+    assert environment["HOME"] == str(components.CONTAINER_SCRATCH_DIR / "home")
+    assert environment["TORQ_COMPONENT_DEP_BASE"] == str(
+        components.CONTAINER_SCRATCH_DIR / "dependencies/base"
+    )
+    assert json.loads(environment["TORQ_COMPONENT_DEPENDENCIES"]) == {
+        "base": environment["TORQ_COMPONENT_DEP_BASE"],
+    }
 
 
 def test_container_script_sees_only_declared_repository_inputs(
@@ -246,6 +286,14 @@ def test_sccache_build_lifecycle(
         assert environment["SCCACHE_BASEDIRS"] == str(worktree)
     else:
         assert Path(environment["SCCACHE_BASEDIRS"]).name == "source"
+        run_environment = json.loads(
+            (tmp_path / "docker-state.json").read_text()
+        )["run_environments"][0]
+        assert run_environment["SCCACHE_BASEDIRS"] == str(components.CONTAINER_WORKTREE)
+        assert run_environment["SCCACHE_SERVER_UDS"] == str(
+            components.CONTAINER_SCRATCH_DIR / "sccache.sock"
+        )
+        assert run_environment["SCCACHE_DIR"] == str(tmp_path / "cache/sccache")
     assert environment["SCCACHE_MULTILEVEL_CHAIN"] == "disk,s3"
     assert Path(environment["SCCACHE_DIR"]) == tmp_path / "cache/sccache"
     assert Path(environment["SCCACHE_DIR"]).is_dir()
@@ -608,7 +656,8 @@ def test_script_runs_through_docker_image(
     assert commands[0][-9:] == [
         "builder:latest",
         "bash", "-c", components.CONTAINER_BUILD_SCRIPT, "torq-forge-user",
-        str(os.getuid()), str(os.getgid()), "bash", str(script),
+        str(os.getuid()), str(os.getgid()), "bash",
+        str(components.CONTAINER_WORKTREE / "build.sh"),
     ]
     assert run_options == [{"env": dict(os.environ), "show_output": True}]
 

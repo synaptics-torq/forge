@@ -214,6 +214,13 @@ The build environment also provides `TORQ_COMPONENT`,
 `TORQ_COMPONENT_DEP_<NAME>` variable per dependency. Archive dependencies are
 available as paths; Docker-image dependencies are available as local image tags.
 
+A containerized build script runs in `/torq-forge/source`, whatever temporary
+directory holds the sources on the host. Its scratch directory, with `HOME` and
+the archive dependencies, is `/torq-forge`. Paths that compilers and linkers
+write into outputs, such as debug information, `__FILE__` and RPATH entries,
+are then the same in every build. Native runners build in Forge's cached
+checkout, whose path depends on the cache directory.
+
 For reproducible builds, declare all source paths and dependencies that affect
 the output. A change to a declared source, selected submodule commit, dependency
 artifact, or build parameter changes the source hash and therefore invalidates
