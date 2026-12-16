@@ -11,7 +11,7 @@ import tarfile
 import tempfile
 import time
 import uuid
-from collections.abc import Generator, Iterable
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
@@ -82,6 +82,7 @@ class Project:
                 pull_images, aws_credentials,
             )
         self.pull_images = pull_images
+        self._components: dict[str, Component] = {}
         self.git_cache_dir = cache_dir / "git"
         self.objects = GitObjects.local(repo_root)
         self.commit = _run(
@@ -95,7 +96,9 @@ class Project:
 
     def component(self, name: str) -> Component:
         """Loads the named component at the pinned commit."""
-        return Component(self, name)
+        if name not in self._components:
+            self._components[name] = Component(self, name)
+        return self._components[name]
 
     def component_names(self) -> list[str]:
         """Lists the components defined at the pinned commit."""
@@ -222,13 +225,10 @@ class Project:
                 return None
         raise AssertionError("unreachable")
 
-    def _dependency_component(
-        self, component: Component, reference: str,
-        resolved: dict[str, ResolvedComponent],
-    ) -> Component:
+    def _dependency_component(self, component: Component, reference: str) -> Component:
         """Loads a dependency's producer and validates the selected artifact."""
         name, artifact = _dependency_parts(reference)
-        producer = resolved[name].component if name in resolved else self.component(name)
+        producer = self.component(name)
         if producer.named_artifacts and ":" not in reference:
             raise ComponentError(
                 f"Component {component.name}: dependency {reference} must select "
@@ -239,142 +239,6 @@ class Project:
                 f"Component {component.name}: unknown dependency artifact {reference}"
             )
         return producer
-
-    def _resolve_dependencies(
-        self,
-        component: Component,
-        *,
-        build: bool,
-        visiting: list[str],
-        resolved: dict[str, ResolvedComponent],
-        missing: set[str] | None = None,
-        hashes_only: bool = False,
-    ) -> dict[str, ArtifactHash] | None:
-        """Resolves producers once and selects only the requested output hashes."""
-        hashes: dict[str, ArtifactHash] = {}
-        for reference in component.dependencies:
-            _, artifact = _dependency_parts(reference)
-            producer = self._dependency_component(component, reference, resolved)
-            dependency = self._resolve(
-                producer,
-                build=build,
-                visiting=visiting,
-                resolved=resolved,
-                missing=missing,
-                hashes_only=hashes_only,
-            )
-            if dependency is None:
-                if not hashes_only:
-                    logger.warning(
-                        "Cache miss: %s (dependency unavailable: %s)",
-                        component.name, reference,
-                    )
-                if missing is not None:
-                    missing.add(component.name)
-                return None
-            hashes[reference] = dependency.artifact_hashes[artifact]
-        return hashes
-
-    def _resolve(
-        self,
-        component: Component,
-        *,
-        build: bool,
-        visiting: list[str],
-        resolved: dict[str, ResolvedComponent],
-        missing: set[str] | None = None,
-        hashes_only: bool = False,
-    ) -> ResolvedComponent | None:
-        """Resolves a component and its dependencies depth-first."""
-        name = component.name
-        if name in resolved:
-            return resolved[name]
-        if missing is not None and name in missing:
-            return None
-        if name in visiting:
-            cycle = " -> ".join([*visiting, name])
-            raise ComponentError(f"Component dependency cycle: {cycle}")
-
-        if hashes_only:
-            source_hash = self.cache.lookup_source_hash(component)
-            if source_hash is not None:
-                artifact_hashes = self.cache.lookup_hashes(component, source_hash)
-                if artifact_hashes is not None:
-                    result = ResolvedComponent(component, source_hash, artifact_hashes)
-                    resolved[name] = result
-                    return result
-                if missing is not None:
-                    missing.add(name)
-                return None
-            for path in sorted({component.path, *component.sources}):
-                if self._find_source_object_id(component, path) is None:
-                    logger.warning(
-                        "Cannot determine source hash for %s at %s: "
-                        "source path does not exist: %s",
-                        name, self.commit, path,
-                    )
-                    if missing is not None:
-                        missing.add(name)
-                    return None
-
-        dependency_hashes = self._resolve_dependencies(
-            component,
-            build=build,
-            visiting=[*visiting, name],
-            resolved=resolved,
-            missing=missing,
-            hashes_only=hashes_only,
-        )
-        if dependency_hashes is None:
-            if missing is not None:
-                missing.add(name)
-            return None
-
-        with _timed(f"{name}: source hash and cache lookup"):
-            cached_source_hash = (
-                None if hashes_only else self.cache.lookup_source_hash(component)
-            )
-            source_hash = cached_source_hash
-            if source_hash is None:
-                source_hash = self.source_hash(component, dependency_hashes)
-            artifact_hashes = (
-                self.cache.lookup_hashes(component, source_hash)
-                if hashes_only else self.cache.lookup_available(component, source_hash)
-            )
-        if (
-            artifact_hashes is not None
-            and not hashes_only
-            and component.artifact_type == "docker_image"
-            and not isinstance(self.cache, RemoteCache)
-            and not self._docker_image_exists(artifact_hashes[name])
-        ):
-            logger.info("Cached Docker image is missing from the local daemon: %s", name)
-            artifact_hashes = None
-        if artifact_hashes is not None:
-            logger.info(
-                "Cache hit: %s (source %s, artifacts %s)",
-                name,
-                source_hash,
-                artifact_hashes,
-            )
-            result = ResolvedComponent(component, source_hash, artifact_hashes)
-            resolved[name] = result
-            return result
-        if not hashes_only:
-            logger.warning("Cache miss: %s (source %s)", name, source_hash)
-        if not build:
-            if missing is not None:
-                missing.add(name)
-            return None
-        # A rebuild may use different dependency bytes at the same root commit.
-        if cached_source_hash is not None:
-            source_hash = self.source_hash(component, dependency_hashes)
-        artifact_hashes = self._build_component(
-            component, source_hash, dependency_hashes, resolved
-        )
-        result = ResolvedComponent(component, source_hash, artifact_hashes)
-        resolved[name] = result
-        return result
 
     def _prepare_worktree(
         self, component: Component, worktree: Path, submodules: Iterable[str]
@@ -506,7 +370,6 @@ class Project:
         component: Component,
         dependency_hashes: dict[str, ArtifactHash],
         worktree: Path,
-        resolved: dict[str, ResolvedComponent],
         *,
         dependency_root: Path | None = None,
     ) -> tuple[dict[str, str], list[Path]]:
@@ -519,7 +382,7 @@ class Project:
         dependency_values: dict[str, str] = {}
         read_only_paths: list[Path] = []
         for reference, artifact_hash in dependency_hashes.items():
-            dependency_component = resolved[_dependency_parts(reference)[0]].component
+            dependency_component = self.component(_dependency_parts(reference)[0])
             if dependency_component.artifact_type == "docker_image":
                 if not self._docker_image_exists(artifact_hash):
                     if (
@@ -551,7 +414,6 @@ class Project:
         component: Component,
         source_hash: SourceHash,
         dependency_hashes: dict[str, ArtifactHash],
-        resolved: dict[str, ResolvedComponent],
     ) -> dict[str, ArtifactHash]:
         in_github = os.environ.get("GITHUB_ACTIONS") == "true"
 
@@ -567,7 +429,7 @@ class Project:
         succeeded = False
         try:
             artifact_hashes = self._build_component_impl(
-                component, source_hash, dependency_hashes, resolved
+                component, source_hash, dependency_hashes
             )
             succeeded = True
             return artifact_hashes
@@ -586,7 +448,6 @@ class Project:
         component: Component,
         source_hash: SourceHash,
         dependency_hashes: dict[str, ArtifactHash],
-        resolved: dict[str, ResolvedComponent],
     ) -> dict[str, ArtifactHash]:
         """Builds and caches a component while holding the worktree lock."""
         with (
@@ -602,7 +463,7 @@ class Project:
                     worktree = staged_worktree
             with _timed(f"{component.name}: load dependencies"):
                 dependency_values, dependency_read_only_paths = self._load_dependencies(
-                    component, dependency_hashes, worktree, resolved,
+                    component, dependency_hashes, worktree,
                     dependency_root=(
                         scratch_dir / "dependencies" if not component.runner else None
                     ),
@@ -627,7 +488,7 @@ class Project:
                         f"in environment variable {key}"
                     )
                 environment[key] = path
-            image = self._build_image_reference(component, dependency_hashes, resolved)
+            image = self._build_image_reference(component, dependency_hashes)
             component_dir = worktree / component.path
             run = partial(
                 self._run_script,
@@ -668,7 +529,7 @@ class Project:
                     {
                         reference: Path(value)
                         for reference, value in dependency_values.items()
-                        if resolved[_dependency_parts(reference)[0]].component.artifact_type
+                        if self.component(_dependency_parts(reference)[0]).artifact_type
                         == "archive"
                     },
                 )
@@ -746,14 +607,13 @@ class Project:
         self,
         component: Component,
         dependency_hashes: dict[str, ArtifactHash],
-        resolved: dict[str, ResolvedComponent],
     ) -> str | None:
         """Returns the Docker image to build in, pulling hub images if missing."""
         if component.build_image is None:
             return None
         image_type, reference = component.build_image
         if image_type == "component":
-            if resolved[reference].component.artifact_type != "docker_image":
+            if self.component(reference).artifact_type != "docker_image":
                 raise ComponentError(
                     f"Component {component.name}: build image component "
                     f"{reference} must have type docker_image"
@@ -938,19 +798,15 @@ class Project:
                 raise ComponentError(f"Not a registered cached worktree: {worktree}")
             yield worktree
 
-    def build(
-        self, names: list[str]
-    ) -> dict[str, ResolvedComponent]:
-        """Builds the named components and dependencies, reusing cache hits."""
-        resolved: dict[str, ResolvedComponent] = {}
-        for name in names:
-            self._resolve(
-                self.component(name),
-                build=True,
-                visiting=[],
-                resolved=resolved,
-            )
-        return resolved
+    def build(self, names: list[str]) -> dict[str, ResolvedComponent]:
+        """Builds the named components and the dependencies they need, reusing cache hits.
+
+        Returns the available components, dependencies first.
+        """
+        resolution = _Resolution(self, names)
+        resolution.build(names)
+        results = {name: resolution.check(name) for name in resolution.order}
+        return {name: result for name, result in results.items() if result is not None}
 
     def check(self) -> dict[str, list[str]]:
         """Validates all manifests and declared inputs without consulting artifact caches."""
@@ -970,204 +826,36 @@ class Project:
                     errors.append(str(error))
             for reference in component.dependencies:
                 try:
-                    self._dependency_component(component, reference, {})
+                    self._dependency_component(component, reference)
                 except ComponentError as error:
                     errors.append(str(error))
         return results
 
-    def check_cache(self, names: list[str]) -> bool:
-        """Returns whether the components and all their dependencies are cached."""
-        resolved: dict[str, ResolvedComponent] = {}
-        for name in names:
-            if self._resolve(
-                self.component(name),
-                build=False,
-                visiting=[],
-                resolved=resolved,
-            ) is None:
-                return False
-        return True
-
     def check_caches(
         self, names: list[str], *, pretty_summary: Path | None = None,
     ) -> dict[str, ResolvedComponent | None]:
-        """Checks components and dependencies, sharing results across the batch."""
-        graph: dict[str, Component] = {}
-        if pretty_summary is not None:
-            pending = list(reversed(names))
-            while pending:
-                name = pending.pop()
-                if name in graph:
-                    continue
-                component = self.component(name)
-                graph[name] = component
-                pending.extend(
-                    _dependency_parts(reference)[0]
-                    for reference in reversed(component.dependencies)
-                )
-
-        resolved: dict[str, ResolvedComponent] = {}
-        missing: set[str] = set()
+        """Checks components and dependencies; a dependency miss also makes its consumers miss."""
+        resolution = _Resolution(self, names)
         results: dict[str, ResolvedComponent | None] = {}
-        check_names = list(graph) if pretty_summary is not None else names
-        for name in check_names:
-            results[name] = self._resolve(
-                graph[name] if pretty_summary is not None else self.component(name),
-                build=False,
-                visiting=[],
-                resolved=resolved,
-                missing=missing,
-            )
+        for name in resolution.order:
+            dependencies = (_dependency_parts(reference)[0]
+                            for reference in resolution.components[name].dependencies)
+            available = all(results[dependency] is not None for dependency in dependencies)
+            results[name] = resolution.check(name) if available else None
         if pretty_summary is not None:
-            _write_pretty_summary(pretty_summary, graph, results)
+            _write_pretty_summary(pretty_summary, resolution.components, results)
         return {name: results[name] for name in names}
 
     def resolve_manifest(
         self, names: list[str], *, build: bool, pretty_summary: Path | None = None,
     ) -> dict[str, ResolvedComponent | None]:
         """Reports each component independently and builds only requested misses."""
-        graph: dict[str, Component] = {}
-        parents: dict[str, set[str]] = {}
-        order: list[str] = []
-        visiting: list[str] = []
-
-        def visit(name: str) -> None:
-            if name in visiting:
-                raise ComponentError(
-                    f"Component dependency cycle: {' -> '.join([*visiting, name])}"
-                )
-            if name in graph:
-                return
-            component = self.component(name)
-            graph[name] = component
-            visiting.append(name)
-            for reference in component.dependencies:
-                producer = self._dependency_component(component, reference, {})
-                parents.setdefault(producer.name, set()).add(name)
-                visit(producer.name)
-            visiting.pop()
-            order.append(name)
-
-        for name in names:
-            visit(name)
-
-        metadata: dict[str, ResolvedComponent | None] = {}
-        available: set[str] = set()
-        invalidated: set[str] = set()
-        pending = set(names)
-
-        def invalidate_parents(name: str) -> None:
-            # A rebuild can change output hashes even at the same commit.
-            todo = list(parents.get(name, ()))
-            seen: set[str] = set()
-            while todo:
-                parent = todo.pop()
-                if parent in seen:
-                    continue
-                seen.add(parent)
-                invalidated.add(parent)
-                metadata.pop(parent, None)
-                available.discard(parent)
-                if parent in names:
-                    pending.add(parent)
-                todo.extend(parents.get(parent, ()))
-
-        def hashes_for(name: str) -> ResolvedComponent | None:
-            if name in metadata:
-                return metadata[name]
-            component = graph[name]
-            source_hash = (
-                None if name in invalidated else self.cache.lookup_source_hash(component)
-            )
-            if source_hash is None:
-                dependency_hashes: dict[str, ArtifactHash] = {}
-                for reference in component.dependencies:
-                    dependency, artifact = _dependency_parts(reference)
-                    result = hashes_for(dependency)
-                    if result is None:
-                        metadata[name] = None
-                        return None
-                    dependency_hashes[reference] = result.artifact_hashes[artifact]
-                source_hash = self.source_hash(component, dependency_hashes)
-            hashes = self.cache.lookup_hashes(component, source_hash)
-            if hashes is None:
-                metadata[name] = None
-                return None
-            result = ResolvedComponent(component, source_hash, hashes)
-            metadata[name] = result
-            invalidated.discard(name)
-            return result
-
-        def check(name: str) -> ResolvedComponent | None:
-            result = hashes_for(name)
-            if result is None:
-                return None
-            if name in available:
-                return result
-            hashes = self.cache.lookup_available(result.component, result.source_hash)
-            if (
-                hashes is not None
-                and result.component.artifact_type == "docker_image"
-                and not isinstance(self.cache, RemoteCache)
-                and not self._docker_image_exists(hashes[name])
-            ):
-                hashes = None
-            if hashes is None:
-                return None
-            result = ResolvedComponent(result.component, result.source_hash, hashes)
-            metadata[name] = result
-            available.add(name)
-            return result
-
-        def ensure(name: str) -> ResolvedComponent:
-            result = check(name)
-            if result is not None:
-                return result
-            component = graph[name]
-            # A later dependency may rebuild an input of an earlier dependency.
-            while True:
-                dependencies: dict[str, ResolvedComponent] = {}
-                for reference in component.dependencies:
-                    dependency, _ = _dependency_parts(reference)
-                    dependencies[dependency] = ensure(dependency)
-                if all(metadata.get(key) == value for key, value in dependencies.items()):
-                    break
-            dependency_hashes = {
-                reference: dependencies[_dependency_parts(reference)[0]].artifact_hashes[
-                    _dependency_parts(reference)[1]
-                ]
-                for reference in component.dependencies
-            }
-            source_hash = self.source_hash(component, dependency_hashes)
-            invalidated.discard(name)
-            metadata.pop(name, None)
-            available.discard(name)
-            result = check(name)
-            if result is not None:
-                return result
-            hashes = self._build_component(component, source_hash, dependency_hashes, dependencies)
-            result = ResolvedComponent(component, source_hash, hashes)
-            metadata[name] = result
-            available.add(name)
-            invalidate_parents(name)
-            return result
-
+        resolution = _Resolution(self, names)
         if build:
-            while pending:
-                name = next(name for name in order if name in pending)
-                pending.remove(name)
-                ensure(name)
-            available.clear()
-
-        results = {name: check(name) for name in graph}
-        if build:
-            missing = [name for name in names if results[name] is None]
-            if missing:
-                raise ComponentError(
-                    f"Requested build outputs are no longer available: {', '.join(missing)}"
-                )
+            resolution.build(names)
+        results = {name: resolution.check(name) for name in resolution.components}
         if pretty_summary is not None:
-            _write_pretty_summary(pretty_summary, graph, results)
+            _write_pretty_summary(pretty_summary, resolution.components, results)
         return results
 
     def describe(self, result: ResolvedComponent) -> dict[str, Any]:
@@ -1210,8 +898,7 @@ class Project:
             }
             for project, manifest in zip(projects, manifests)
         ]
-        resolved: list[dict[str, ResolvedComponent]] = [{}, {}]
-        missing: list[set[str]] = [set(), set()]
+        resolutions = [_Resolution(project, [], missing_sources_ok=True) for project in projects]
 
         def status(before: object, after: object) -> str:
             if before is None:
@@ -1226,15 +913,10 @@ class Project:
             name, artifact = _dependency_parts(reference)
             component = manifests[index].get(name)
             if consumer is not None and reference in consumer.dependencies:
-                component = projects[index]._dependency_component(
-                    consumer, reference, resolved[index]
-                )
+                component = projects[index]._dependency_component(consumer, reference)
             if component is None or artifact not in component.artifact_names:
                 return None
-            result = projects[index]._resolve(
-                component, build=False, visiting=[], resolved=resolved[index],
-                missing=missing[index], hashes_only=True,
-            )
+            result = resolutions[index].hashes(name)
             return None if result is None else result.artifact_hashes[artifact]
 
         def inputs_unchanged(
@@ -1338,18 +1020,173 @@ class Project:
                     f"output={_terminal_status(output_status)}"
                 )
 
-    def source_hash_for(self, name: str) -> SourceHash | None:
-        """Returns the pinned source ID, resolving dependencies only on an index miss."""
-        component = self.component(name)
-        cached = self.cache.lookup_source_hash(component)
-        if cached is not None:
-            return cached
-        dependency_hashes = self._resolve_dependencies(
-            component, build=False, visiting=[name], resolved={}
-        )
-        if dependency_hashes is None:
+
+
+class _Resolution:
+    """
+    Resolves components at the project's commit, sharing the lookups of their dependencies.
+
+    Each component is reported on its own: a cached component is a hit even when one of its
+    dependencies isn't available. build() makes the requested components available, and builds a
+    dependency only when a component that needs it must be built.
+    """
+
+    def __init__(self, project: Project, names: list[str], *, missing_sources_ok: bool = False):
+        """Loads the named components and their dependencies, rejecting cycles."""
+        self.project = project
+        # compare reads old commits, where a declared source can be missing: such a component has
+        # no hashes instead of being an error.
+        self.missing_sources_ok = missing_sources_ok
+        self.components: dict[str, Component] = {}
+        self.consumers: dict[str, set[str]] = {}
+        self.order: list[str] = []  # dependencies first
+        self.metadata: dict[str, ResolvedComponent | None] = {}
+        self.available: set[str] = set()
+        # components whose stored source hash may be stale because a dependency was rebuilt
+        self.invalidated: set[str] = set()
+        for name in names:
+            self._visit(name, [])
+
+    def _visit(self, name: str, visiting: list[str]) -> None:
+        if name in visiting:
+            raise ComponentError(f"Component dependency cycle: {' -> '.join([*visiting, name])}")
+        if name in self.components:
+            return
+        component = self.project.component(name)
+        self.components[name] = component
+        for reference in component.dependencies:
+            producer = self.project._dependency_component(component, reference)
+            self.consumers.setdefault(producer.name, set()).add(name)
+            self._visit(producer.name, [*visiting, name])
+        self.order.append(name)
+
+    def _dependency_hashes(
+        self, component: Component, resolve: Callable[[str], ResolvedComponent | None],
+    ) -> dict[str, ArtifactHash] | None:
+        """The output hash of each dependency of component, or None if one has none."""
+        hashes: dict[str, ArtifactHash] = {}
+        for reference in component.dependencies:
+            producer = self.project._dependency_component(component, reference)
+            result = resolve(producer.name)
+            if result is None:
+                return None
+            hashes[reference] = result.artifact_hashes[_dependency_parts(reference)[1]]
+        return hashes
+
+    def _has_sources(self, component: Component) -> bool:
+        for path in sorted({component.path, *component.sources}):
+            if self.project._find_source_object_id(component, path) is None:
+                logger.warning(
+                    "Cannot determine source hash for %s at %s: source path does not exist: %s",
+                    component.name, self.project.commit, path,
+                )
+                return False
+        return True
+
+    def hashes(self, name: str) -> ResolvedComponent | None:
+        """The recorded output hashes of a component, without checking that the outputs exist."""
+        if name in self.metadata:
+            return self.metadata[name]
+        component = self.project.component(name)
+        cache = self.project.cache
+        result = None
+        source_hash = None if name in self.invalidated else cache.lookup_source_hash(component)
+        if source_hash is None and (not self.missing_sources_ok or self._has_sources(component)):
+            dependency_hashes = self._dependency_hashes(component, self.hashes)
+            if dependency_hashes is not None:
+                source_hash = self.project.source_hash(component, dependency_hashes)
+        if source_hash is not None:
+            hashes = cache.lookup_hashes(component, source_hash)
+            if hashes is not None:
+                result = ResolvedComponent(component, source_hash, hashes)
+                self.invalidated.discard(name)
+        self.metadata[name] = result
+        return result
+
+    def check(self, name: str) -> ResolvedComponent | None:
+        """The component if its outputs are available, locally or remotely, else None."""
+        result = self.hashes(name)
+        if result is None or name in self.available:
+            return result
+        component = result.component
+        hashes = self.project.cache.lookup_available(component, result.source_hash)
+        if (
+            hashes is not None
+            and component.artifact_type == "docker_image"
+            and not isinstance(self.project.cache, RemoteCache)
+            and not self.project._docker_image_exists(hashes[name])
+        ):
+            hashes = None
+        if hashes is None:
             return None
-        return self.source_hash(component, dependency_hashes)
+        result = ResolvedComponent(component, result.source_hash, hashes)
+        self.metadata[name] = result
+        self.available.add(name)
+        return result
+
+    def ensure(self, name: str) -> ResolvedComponent:
+        """Makes a component available, building it and the dependencies it needs if missing."""
+        if name in self.available:
+            return self.metadata[name]
+        result = self.check(name)
+        if result is not None:
+            logger.info("Cache hit: %s (source %s)", name, result.source_hash)
+            return result
+        component = self.components[name]
+        # A later dependency may rebuild an input of an earlier dependency.
+        while True:
+            dependencies = {
+                dependency: self.ensure(dependency)
+                for dependency in (_dependency_parts(reference)[0]
+                                   for reference in component.dependencies)
+            }
+            if all(self.metadata.get(key) == value for key, value in dependencies.items()):
+                break
+        dependency_hashes = self._dependency_hashes(component, dependencies.get)
+        source_hash = self.project.source_hash(component, dependency_hashes)
+        self.invalidated.discard(name)
+        self.metadata.pop(name, None)
+        self.available.discard(name)
+        result = self.check(name)
+        if result is not None:
+            return result
+        logger.warning("Cache miss: %s (source %s)", name, source_hash)
+        hashes = self.project._build_component(component, source_hash, dependency_hashes)
+        result = ResolvedComponent(component, source_hash, hashes)
+        self.metadata[name] = result
+        self.available.add(name)
+        self._invalidate_consumers(name)
+        return result
+
+    def _invalidate_consumers(self, name: str) -> None:
+        """Forgets what was resolved from the old outputs of a rebuilt component."""
+        todo = list(self.consumers.get(name, ()))
+        seen: set[str] = set()
+        while todo:
+            consumer = todo.pop()
+            if consumer in seen:
+                continue
+            seen.add(consumer)
+            self.invalidated.add(consumer)
+            self.metadata.pop(consumer, None)
+            self.available.discard(consumer)
+            todo.extend(self.consumers.get(consumer, ()))
+
+    def build(self, names: list[str]) -> None:
+        """Makes the requested components available, rebuilding those a rebuild invalidated."""
+        pending = set(names)
+        while pending:
+            name = next(name for name in self.order if name in pending)
+            pending.remove(name)
+            self.ensure(name)
+            pending.update(consumer for consumer in names if consumer in self.invalidated)
+        # check outputs again: a later build may have replaced them
+        self.available.clear()
+        missing = [name for name in names if self.check(name) is None]
+        if missing:
+            raise ComponentError(
+                f"Requested build outputs are no longer available: {', '.join(missing)}"
+            )
 
 
 def _container_value(value: str | Path, *, mounts: dict[Path, Path]) -> str:
