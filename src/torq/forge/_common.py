@@ -11,7 +11,6 @@ import re
 import subprocess
 import sys
 import tarfile
-import tempfile
 import time
 from typing import Any, BinaryIO
 
@@ -53,8 +52,6 @@ def _repository_root() -> Path:
 
 
 REPO_ROOT = _repository_root()
-
-COMPONENT_DIR = Path(__file__).resolve().parent / "components"
 
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "torq_components"
 

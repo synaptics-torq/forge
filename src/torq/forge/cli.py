@@ -310,12 +310,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             )
         if action == "check":
             action_parser.description = (
-                "Print hit/miss status to stdout and miss reasons to stderr. "
-                "Sources, dependencies, and parameters are compared with the most "
-                "recent local cache entry containing input details. Older entries "
-                "and cold caches report an unknown reason."
+                "Print the hit/miss status of each component. Cache misses do not set a "
+                "failure exit code."
             )
-            action_parser.description += " Cache misses do not set a failure exit code."
             action_parser.add_argument(
                 "--pretty-summary",
                 type=Path,

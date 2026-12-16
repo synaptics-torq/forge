@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import os
 import re
 import shutil
@@ -129,10 +128,6 @@ class LocalCache:
         path = self.artifact_path(component, artifact_hash)
         return path.stat().st_size if path.is_file() else None
 
-    def image_size(self, component: Component, artifact_hash: ArtifactHash) -> int | None:
-        """Returns the size in bytes of a Docker image known to the cache, if any."""
-        return None
-
     def image_reference(self, component: Component, artifact_hash: ArtifactHash) -> str | None:
         """Returns a registry reference the image can be pulled from, if any."""
         return None
@@ -193,20 +188,3 @@ class LocalCache:
             os.replace(temporary_metadata, metadata_path)
         finally:
             temporary_metadata.unlink(missing_ok=True)
-
-    def clean(self, component: Component) -> None:
-        """Removes all cached artifacts and metadata for a component."""
-        for directory in (
-            self.artifacts_dir / component.name,
-            self.metadata_dir / component.name,
-            self.source_ids_dir / component.name,
-        ):
-            try:
-                if directory.is_symlink() or not directory.is_dir():
-                    directory.unlink(missing_ok=True)
-                else:
-                    shutil.rmtree(directory)
-            except OSError as error:
-                raise ComponentError(
-                    f"Unable to clean cache for {component.name}: {error}"
-                ) from error
