@@ -25,10 +25,9 @@ from ._common import (
     _image_config_digest, _is_name, _local_image_tag, _run, _terminal_status, _timed,
     _validate_relative_path, logger,
 )
-from .cache import LocalCache
 from .component import Component
 from .git_objects import GitObjects
-from .remote_cache import RemoteCache, RemoteLocation, _sccache_environment
+from .remote_cache import Cache, RemoteLocation, _sccache_environment
 
 
 @dataclass(frozen=True)
@@ -73,14 +72,12 @@ class Project:
                 for key, value in values.items()
             ):
                 raise ComponentError("Build parameters must map component names to string environment variables")
-        self.cache = LocalCache(cache_dir)
         if ecr_caches and not s3_caches:
             raise ComponentError("ECR caches require an S3 cache for metadata")
-        if s3_caches or ecr_caches:
-            self.cache = RemoteCache(
-                cache_dir, s3_caches or [], ecr_caches or [], self._docker_image_exists,
-                pull_images, aws_credentials,
-            )
+        self.cache = Cache(
+            cache_dir, s3_caches or [], ecr_caches or [], self._docker_image_exists,
+            pull_images, aws_credentials,
+        )
         self.pull_images = pull_images
         self._components: dict[str, Component] = {}
         self.git_cache_dir = cache_dir / "git"
@@ -386,8 +383,7 @@ class Project:
             if dependency_component.artifact_type == "docker_image":
                 if not self._docker_image_exists(artifact_hash):
                     if (
-                        not isinstance(self.cache, RemoteCache)
-                        or not self.cache.pull_images
+                        not self.cache.pull_images
                         or not self.cache._pull_image(dependency_component, artifact_hash)
                     ):
                         raise ComponentError(
@@ -869,13 +865,10 @@ class Project:
         }
         if result.component.artifact_type == "archive":
             description["archive_locations"] = {
-                name: (
-                    self.cache.archive_locations(result.component, artifact_hash)
-                    if isinstance(self.cache, RemoteCache) else []
-                )
+                name: self.cache.archive_locations(result.component, artifact_hash)
                 for name, artifact_hash in result.artifact_hashes.items()
             }
-        elif isinstance(self.cache, RemoteCache):
+        else:
             reference = self.cache.image_reference(result.component, result.artifact_hash)
             if reference is not None:
                 description["image"] = reference
@@ -1110,13 +1103,6 @@ class _Resolution:
             return result
         component = result.component
         hashes = self.project.cache.lookup_available(component, result.source_hash)
-        if (
-            hashes is not None
-            and component.artifact_type == "docker_image"
-            and not isinstance(self.project.cache, RemoteCache)
-            and not self.project._docker_image_exists(hashes[name])
-        ):
-            hashes = None
         if hashes is None:
             return None
         result = ResolvedComponent(component, result.source_hash, hashes)

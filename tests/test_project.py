@@ -41,7 +41,8 @@ def test_compare_sources_and_cached_dependency_outputs(
     def unexpected_artifact_lookup(*args, **kwargs):
         pytest.fail("Comparisons must not fetch artifacts or inspect Docker images")
 
-    monkeypatch.setattr(components.LocalCache, "lookup", unexpected_artifact_lookup)
+    for method in ("lookup_available", "fetch_artifact"):
+        monkeypatch.setattr(components.Cache, method, unexpected_artifact_lookup)
     monkeypatch.setattr(
         components.Project, "_docker_image_exists", unexpected_artifact_lookup
     )

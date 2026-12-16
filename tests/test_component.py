@@ -31,8 +31,8 @@ def test_check_validates_pinned_commit_without_artifact_cache(
     def unexpected_cache_lookup(*args, **kwargs):
         pytest.fail("Manifest validation must not build or consult artifact caches")
 
-    for method in ("lookup", "lookup_hashes", "lookup_source_hash"):
-        monkeypatch.setattr(components.LocalCache, method, unexpected_cache_lookup)
+    for method in ("lookup_available", "lookup_hashes", "lookup_source_hash"):
+        monkeypatch.setattr(components.Cache, method, unexpected_cache_lookup)
     monkeypatch.setattr(components.Project, "_build_component", unexpected_cache_lookup)
     monkeypatch.setattr(components, "REPO_ROOT", repo)
     args = ["check-components", "--commit", original.commit, "--cache-dir", str(cache)]

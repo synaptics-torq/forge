@@ -169,7 +169,7 @@ def test_manifest_sizes_query_recorded_locations_without_checkout(
     monkeypatch.setattr(components, "Project", unexpected_project)
     monkeypatch.setattr(components, "_run", unexpected_run)
     monkeypatch.setattr(
-        components.RemoteCache, "_get_ecr_client",
+        components.Cache, "_get_ecr_client",
         lambda self, location: SimpleNamespace(describe_images=describe_images),
     )
     args = ["get-artifact-size", "--artifact-manifest", str(manifest)]
@@ -640,9 +640,9 @@ def test_remote_named_outputs_require_complete_verified_set(
         path.write_text(path.name)
         outputs[path.name] = (components._file_hash(path), path)
     location = components._remote_location("rw:s3://cache", kind="s3")
-    cache = components.RemoteCache(tmp_path / "writer", [location], [], lambda _: False)
+    cache = components.Cache(tmp_path / "writer", [location], [], lambda _: False)
     cache.store(component, source_hash, outputs)
-    reader = components.RemoteCache(tmp_path / "reader", [location], [], lambda _: False)
+    reader = components.Cache(tmp_path / "reader", [location], [], lambda _: False)
     second_key = f"s3://cache/artifacts/named/{outputs['two'][0]}"
     second = remote_storage.objects.pop(second_key)
     remote_storage.calls.clear()
@@ -714,7 +714,7 @@ def test_remote_ecr_fanout_pull_and_hash_verification(tmp_path: Path, remote_sto
         artifact_type="docker_image",
     )
     source_hash, artifact_hash = "a" * 64, "b" * 64
-    cache = components.RemoteCache(
+    cache = components.Cache(
         tmp_path / "cache", s3, repos,
         lambda value: f"sha256:{value}" in remote_storage.local_images,
     )
@@ -729,7 +729,7 @@ def test_remote_ecr_fanout_pull_and_hash_verification(tmp_path: Path, remote_sto
     assert cache._pull_image(component, artifact_hash)
     remote_storage.local_images.clear()
     del remote_storage.images[references[0]]
-    fresh = components.RemoteCache(
+    fresh = components.Cache(
         tmp_path / "fresh", s3, repos,
         lambda value: f"sha256:{value}" in remote_storage.local_images,
     )
@@ -749,7 +749,7 @@ def test_ecr_pull_verifies_manifest_without_export(
     location = components._remote_location(
         "ro:123456789012.dkr.ecr.eu-west-1.amazonaws.com/images", kind="ecr"
     )
-    cache = components.RemoteCache(tmp_path / "cache", [], [location], lambda _: False)
+    cache = components.Cache(tmp_path / "cache", [], [location], lambda _: False)
     digest = "sha256:" + "d" * 64
     manifest = {"config": {"digest": config_digest}} if config_digest else {}
     requests = []
@@ -808,16 +808,16 @@ def test_remote_ecr_lookup_without_pull(tmp_path: Path, remote_storage) -> None:
     )
     source_hash, artifact_hash = "a" * 64, "b" * 64
     exists = lambda value: f"sha256:{value}" in remote_storage.local_images
-    components.RemoteCache(tmp_path / "cache", s3, repos, exists).store(
+    components.Cache(tmp_path / "cache", s3, repos, exists).store(
         component, source_hash, {"image": (artifact_hash, None)}
     )
     remote_storage.local_images.clear()
     remote_storage.calls.clear()
-    fresh = components.RemoteCache(tmp_path / "fresh", s3, repos, exists, pull_images=False)
+    fresh = components.Cache(tmp_path / "fresh", s3, repos, exists, pull_images=False)
     assert fresh.lookup_available(component, source_hash) == {"image": artifact_hash}
     assert not any(call[:2] == ["docker", "pull"] for call in remote_storage.calls)
     remote_storage.images.clear()
-    assert components.RemoteCache(
+    assert components.Cache(
         tmp_path / "missing", s3, repos, exists, pull_images=False
     ).lookup_available(component, source_hash) is None
 
@@ -999,7 +999,7 @@ def test_cache_configuration_aws_credentials_are_used_for_remote_clients(
         "Session",
         lambda **kwargs: sessions.append(kwargs) or session,
     )
-    cache = components.RemoteCache(
+    cache = components.Cache(
         tmp_path / "cache", s3, ecr, lambda _: False, aws_credentials=credentials
     )
     cache._get_s3_client()
