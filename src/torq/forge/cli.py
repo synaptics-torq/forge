@@ -3,21 +3,19 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
 
 from ._common import (
-    DEFAULT_CACHE_DIR, REPO_ROOT, ComponentError, _dependency_parts, _file_hash,
+    DEFAULT_CACHE_DIR, REPO_ROOT, ComponentError, _dependency_parts,
     _human_size, _is_name, _run,
     _write_json_output, logger,
 )
 from .project import Project
-from .remote_cache import RemoteCache, RemoteLocation, _configured_cache_settings, _remote_location
+from .remote_cache import Cache, RemoteLocation, _configured_cache_settings, _remote_location
 
 
 def _add_options(
@@ -150,27 +148,17 @@ def _archive_locations(
     return artifact_hash, key, remote_locations
 
 
-def _manifest_cache(directory: Path) -> RemoteCache:
+def _manifest_cache(directory: Path) -> Cache:
     _, _, credentials, _ = _configured_cache_settings()
-    return RemoteCache(directory, [], [], lambda _: False, aws_credentials=credentials)
+    return Cache(directory, [], [], lambda _: False, aws_credentials=credentials)
 
 
 def _download_archive(reference: str, manifest: dict[str, Any], output: Path) -> None:
     artifact_hash, key, remote_locations = _archive_locations(reference, manifest)
     cache = _manifest_cache(output.parent)
     try:
-        with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as temporary:
-            downloaded = Path(temporary.name)
-        try:
-            for location in remote_locations:
-                if cache._download(location, key, downloaded):
-                    if _file_hash(downloaded) != artifact_hash:
-                        raise ComponentError(f"Cached artifact hash mismatch: {location.location}")
-                    os.replace(downloaded, output)
-                    return
+        if not cache.download_verified(remote_locations, key, artifact_hash, output):
             raise ComponentError(f"Remote archive is no longer available for {reference}")
-        finally:
-            downloaded.unlink(missing_ok=True)
     except OSError as error:
         raise ComponentError(f"Unable to write archive {output}: {error}") from error
 
@@ -482,7 +470,7 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"{name}\t{'hit' if result is not None else 'miss'}")
             return 0
         elif args.action == "check-credentials":
-            if not isinstance(project.cache, RemoteCache):
+            if not (project.cache.s3 or project.cache.ecr):
                 print("No remote caches configured.")
                 return 0
             results = project.cache.check_credentials()

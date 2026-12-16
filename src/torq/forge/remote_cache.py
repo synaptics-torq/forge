@@ -7,7 +7,7 @@ import json
 import os
 import re
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,7 +18,9 @@ from ._common import (
     ClientError, RetriesExceededError, _file_hash, _local_image_tag, _run, logger,
     boto3, yaml,
 )
-from .cache import LocalCache
+from .cache import (
+    LocalCache, _json_text, _metadata_key, _metadata_record, _parse_metadata, _parse_source_id,
+)
 from .component import Component
 
 
@@ -138,8 +140,11 @@ def _configured_cache_settings(
     )
 
 
-class RemoteCache(LocalCache):
-    """Hydrates the local cache from S3 metadata and S3/ECR artifacts."""
+class Cache(LocalCache):
+    """
+    The local cache, backed by the configured S3 caches (metadata, source IDs and archives) and
+    ECR caches (Docker images), if any.
+    """
 
     def __init__(
         self,
@@ -182,40 +187,48 @@ class RemoteCache(LocalCache):
             )
         return self._ecr_clients[region]
 
+    def _remote_texts(self, key: str) -> Iterator[tuple[str, str]]:
+        """Yields the URL and text of key in each S3 cache that has it, in order."""
+        for location in self.s3:
+            with tempfile.TemporaryDirectory(prefix="torq-remote-cache-") as temporary:
+                path = Path(temporary) / "object"
+                if not self._download(location, key, path):
+                    continue
+                text = path.read_text(encoding="utf-8")
+            yield f"{location.location}/{key}", text
+
+    def _upload_text(self, key: str, text: str) -> list[str]:
+        """Uploads text to every writable S3 cache and returns the errors."""
+        errors: list[str] = []
+        with tempfile.TemporaryDirectory(prefix="torq-remote-cache-") as temporary:
+            path = Path(temporary) / "object"
+            path.write_text(text, encoding="utf-8")
+            for location in self.s3:
+                if not location.writable:
+                    continue
+                try:
+                    self._upload(location, key, path)
+                except ComponentError as error:
+                    errors.append(f"{location.location}: {error}")
+        return errors
+
     def lookup_source_hash(self, component: Component) -> SourceHash | None:
         source_hash = super().lookup_source_hash(component)
         if source_hash is not None:
             return source_hash
         key = self.source_id_key(component)
-        with tempfile.TemporaryDirectory(prefix="torq-source-id-") as temporary:
-            staging = LocalCache(Path(temporary))
-            path = staging.root / key
-            path.parent.mkdir(parents=True, exist_ok=True)
-            for location in self.s3:
-                if not self._download(location, key, path):
-                    continue
-                source_hash = staging.lookup_source_hash(component)
-                if source_hash is not None:
-                    super().store_source_hash(component, source_hash)
-                    return source_hash
+        for where, text in self._remote_texts(key):
+            source_hash = _parse_source_id(text, key, where)
+            super().store_source_hash(component, source_hash)
+            return source_hash
         return None
 
     def store_source_hash(
         self, component: Component, source_hash: SourceHash, *, publish: bool = False,
     ) -> None:
         if publish:
-            errors: list[str] = []
-            with tempfile.TemporaryDirectory(prefix="torq-source-id-") as temporary:
-                staging = LocalCache(Path(temporary))
-                staging.store_source_hash(component, source_hash)
-                key = self.source_id_key(component)
-                for location in self.s3:
-                    if not location.writable:
-                        continue
-                    try:
-                        self._upload(location, key, staging.root / key)
-                    except ComponentError as error:
-                        errors.append(f"{location.location}: {error}")
+            key = self.source_id_key(component)
+            errors = self._upload_text(key, _json_text({"key": key, "source_hash": source_hash}))
             if errors:
                 raise ComponentError("Remote source ID publication failed:\n" + "\n".join(errors))
         super().store_source_hash(component, source_hash)
@@ -242,28 +255,37 @@ class RemoteCache(LocalCache):
         else:
             return True
 
-    def fetch_artifact(
-        self, component: Component, artifact_hash: ArtifactHash
-    ) -> Path | None:
-        local = super().fetch_artifact(component, artifact_hash)
-        if local is not None:
-            return local
-        destination = self.artifact_path(component, artifact_hash)
+    def download_verified(
+        self, locations: list[RemoteLocation], key: str, artifact_hash: ArtifactHash,
+        destination: Path,
+    ) -> bool:
+        """Downloads key from the first location that has it, if its SHA-256 is artifact_hash."""
         destination.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
             downloaded = Path(temporary.name)
         try:
-            for location in self.s3:
-                if self._download(
-                    location, f"artifacts/{component.name}/{artifact_hash}", downloaded
-                ):
+            for location in locations:
+                if self._download(location, key, downloaded):
                     if _file_hash(downloaded) != artifact_hash:
                         raise ComponentError(f"Cached artifact hash mismatch: {location.location}")
                     os.replace(downloaded, destination)
-                    return destination
-            return None
+                    return True
+            return False
         finally:
             downloaded.unlink(missing_ok=True)
+
+    def fetch_artifact(
+        self, component: Component, artifact_hash: ArtifactHash
+    ) -> Path | None:
+        """Returns the path of a cached file artifact, downloading it if needed, or None."""
+        local = super().fetch_artifact(component, artifact_hash)
+        if local is not None:
+            return local
+        destination = self.artifact_path(component, artifact_hash)
+        key = f"artifacts/{component.name}/{artifact_hash}"
+        if not self.download_verified(self.s3, key, artifact_hash, destination):
+            return None
+        return destination
 
     def _upload(self, location: RemoteLocation, key: str, source: Path) -> None:
         bucket, _, prefix = location.location.removeprefix("s3://").partition("/")
@@ -444,64 +466,53 @@ class RemoteCache(LocalCache):
         _run(["docker", "tag", reference, _local_image_tag(artifact_hash)])
         return True
 
-    def lookup_available(
-        self, component: Component, source_hash: SourceHash
-    ) -> dict[str, ArtifactHash] | None:
-        """Checks local and remote output availability without materializing outputs."""
-        with tempfile.TemporaryDirectory(prefix="torq-remote-cache-") as temporary:
-            staging = LocalCache(Path(temporary))
-            for location in [None, *self.s3]:
-                if location is None:
-                    hashes = self.metadata_hashes(component, source_hash)
-                else:
-                    metadata = staging.metadata_dir / component.name / f"{source_hash}.json"
-                    metadata.parent.mkdir(parents=True, exist_ok=True)
-                    if not self._download(
-                        location, f"metadata/{component.name}/{source_hash}.json", metadata
-                    ):
-                        continue
-                    hashes = staging.metadata_hashes(component, source_hash)
-                if hashes is None:
-                    continue
-                if component.artifact_type == "docker_image":
-                    artifact_hash = hashes[component.name]
-                    available = self.image_exists(artifact_hash) or (
-                        self._find_image(component, artifact_hash) is not None
-                    )
-                else:
-                    available = all(
-                        self.artifact_size(component, artifact_hash) is not None
-                        for artifact_hash in hashes.values()
-                    )
-                if available:
-                    if location is not None:
-                        super().store_metadata(component, source_hash, {
-                            name: (value, None) for name, value in hashes.items()
-                        })
-                    return hashes
-                logger.warning("Remote cache output set is incomplete: %s", component.name)
-        return None
+    def _metadata(
+        self, component: Component, source_hash: SourceHash,
+    ) -> Iterator[tuple[dict[str, ArtifactHash], bool]]:
+        """Yields the recorded output hashes, local first, then each S3 cache's, and if remote."""
+        hashes = self.metadata_hashes(component, source_hash)
+        if hashes is not None:
+            yield hashes, False
+        for where, text in self._remote_texts(_metadata_key(component, source_hash)):
+            yield _parse_metadata(component, source_hash, text, where), True
+
+    def _keep_metadata(
+        self, component: Component, source_hash: SourceHash, hashes: dict[str, ArtifactHash],
+    ) -> None:
+        super().store_metadata(
+            component, source_hash, {name: (value, None) for name, value in hashes.items()}
+        )
 
     def lookup_hashes(
         self, component: Component, source_hash: SourceHash
     ) -> dict[str, ArtifactHash] | None:
-        hashes = super().lookup_hashes(component, source_hash)
-        if hashes is not None:
+        """Returns recorded output hashes without checking or fetching the outputs."""
+        for hashes, remote in self._metadata(component, source_hash):
+            if remote:
+                self._keep_metadata(component, source_hash, hashes)
             return hashes
-        with tempfile.TemporaryDirectory(prefix="torq-remote-cache-") as temporary:
-            for location in self.s3:
-                staging = LocalCache(Path(temporary))
-                metadata = staging.metadata_dir / component.name / f"{source_hash}.json"
-                metadata.parent.mkdir(parents=True, exist_ok=True)
-                if self._download(
-                    location, f"metadata/{component.name}/{source_hash}.json", metadata
-                ):
-                    hashes = staging.metadata_hashes(component, source_hash)
-                    if hashes is not None:
-                        super().store_metadata(component, source_hash, {
-                            name: (value, None) for name, value in hashes.items()
-                        })
-                    return hashes
+        return None
+
+    def lookup_available(
+        self, component: Component, source_hash: SourceHash
+    ) -> dict[str, ArtifactHash] | None:
+        """Checks local and remote output availability without fetching the outputs."""
+        for hashes, remote in self._metadata(component, source_hash):
+            if component.artifact_type == "docker_image":
+                artifact_hash = hashes[component.name]
+                available = self.image_exists(artifact_hash) or (
+                    self._find_image(component, artifact_hash) is not None
+                )
+            else:
+                available = all(
+                    self.artifact_size(component, artifact_hash) is not None
+                    for artifact_hash in hashes.values()
+                )
+            if available:
+                if remote:
+                    self._keep_metadata(component, source_hash, hashes)
+                return hashes
+            logger.warning("Cache output set is incomplete: %s", component.name)
         return None
 
     def artifact_size(
@@ -597,19 +608,10 @@ class RemoteCache(LocalCache):
             except ComponentError as error:
                 errors.append(f"{location.location}: {error}")
         if not errors:
-            with tempfile.TemporaryDirectory(prefix="torq-cache-metadata-") as temporary:
-                staging = LocalCache(Path(temporary))
-                staging.store_metadata(
-                    component, source_hash, outputs,
-                )
-                key = f"metadata/{component.name}/{source_hash}.json"
-                for location in self.s3:
-                    if not location.writable:
-                        continue
-                    try:
-                        self._upload(location, key, staging.root / key)
-                    except ComponentError as error:
-                        errors.append(f"{location.location}: {error}")
+            errors = self._upload_text(
+                _metadata_key(component, source_hash),
+                _json_text(_metadata_record(component, source_hash, outputs)),
+            )
         if errors:
             raise ComponentError("Remote cache publication failed:\n" + "\n".join(errors))
         # Do not publish an L1 hit for an unsuccessful remote publication.
