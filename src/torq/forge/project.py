@@ -3,21 +3,20 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
-import logging
 import os
 import re
 import shutil
-import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import uuid
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any
 
 
 from ._common import (
@@ -110,14 +109,6 @@ class Project:
             ],
             cwd=self.repo_root,
         ).splitlines()
-
-    @property
-    def _requires_local_image(self) -> bool:
-        """Whether a cached Docker image must be in the daemon to count as a hit.
-
-        Without pulling, a remote cache lookup already confirmed the image is in ECR.
-        """
-        return self.pull_images or not isinstance(self.cache, RemoteCache)
 
     def _docker_image_exists(self, artifact_hash: ArtifactHash) -> bool:
         """Checks whether the image identified by a cached hash is in the daemon."""
@@ -604,7 +595,7 @@ class Project:
         ):
             with _timed(f"{component.name}: prepare worktree"):
                 self._prepare_worktree(component, worktree, component.submodules)
-                scratch_dir = Path(temp_dir)
+                scratch_dir = Path(temp_dir).resolve()
                 if not component.runner:
                     staged_worktree = scratch_dir / "source"
                     self._stage_sources(component, worktree, staged_worktree)
@@ -669,23 +660,18 @@ class Project:
                     outputs[artifact] = (_file_hash(output_path), output_path)
             else:
                 output_image = f"torq-components:{source_hash}"
-                environment["TORQ_COMPONENT_IMAGE"] = output_image
-                if component.dockerfile is None:
-                    run(component_dir / "build.sh")
-                    config_digest = _image_config_digest(output_image)
-                else:
-                    config_digest = self._build_docker_image(
-                        component,
-                        output_image,
-                        worktree,
-                        scratch_dir,
-                        {
-                            reference: Path(value)
-                            for reference, value in dependency_values.items()
-                            if resolved[_dependency_parts(reference)[0]].component.artifact_type
-                            == "archive"
-                        },
-                    )
+                config_digest = self._build_docker_image(
+                    component,
+                    output_image,
+                    worktree,
+                    scratch_dir,
+                    {
+                        reference: Path(value)
+                        for reference, value in dependency_values.items()
+                        if resolved[_dependency_parts(reference)[0]].component.artifact_type
+                        == "archive"
+                    },
+                )
                 if not re.fullmatch(r"[0-9a-f]{64}", config_digest):
                     raise ComponentError(
                         f"Docker returned an invalid image config digest for "
@@ -720,11 +706,9 @@ class Project:
     ) -> ArtifactHash:
         """Builds an image from staged declared sources.
 
-        The archive dependencies are copied to docker-artifacts/<reference>.tar.gz in the
-        build context, with ':' in the reference replaced by '_'.
+        The archive dependencies are in the build context as docker-artifacts/<reference>.tar.gz,
+        with ':' in the reference replaced by '_'.
         """
-        if component.dockerfile is None:
-            raise ComponentError(f"Component {component.name} does not declare dockerfile")
         context_path = scratch_dir / "context.tar"
         def normalize(member: tarfile.TarInfo) -> tarfile.TarInfo:
             member.uid = member.gid = member.mtime = 0
@@ -734,17 +718,13 @@ class Project:
         with tarfile.open(context_path, "w") as context:
             for path in self._source_paths(component):
                 context.add(worktree / path, arcname=path, filter=normalize)
-
-        if dependency_files:
-            staging_dir = scratch_dir / "dependency-context"
-            artifacts_dir = staging_dir / "docker-artifacts"
-            artifacts_dir.mkdir(parents=True)
-            for reference, path in dependency_files.items():
-                shutil.copyfile(path, artifacts_dir / f"{reference.replace(':', '_')}.tar.gz")
-            artifacts_path = scratch_dir / "docker-artifacts.tar"
-            _run(["tar", "--create", f"--file={artifacts_path}", "-C", str(staging_dir),
-                  "docker-artifacts"])
-            _run(["tar", "--concatenate", f"--file={context_path}", str(artifacts_path)])
+            if dependency_files:
+                directory = tarfile.TarInfo("docker-artifacts")
+                directory.type, directory.mode = tarfile.DIRTYPE, 0o755
+                context.addfile(directory)
+            for reference, path in sorted(dependency_files.items()):
+                arcname = f"docker-artifacts/{reference.replace(':', '_')}.tar.gz"
+                context.add(path, arcname=arcname, filter=normalize)
 
         command = [
             "docker",
@@ -754,8 +734,6 @@ class Project:
             "--tag",
             output_image,
         ]
-        for key, value in sorted(component.build_args.items()):
-            command.extend(["--build-arg", f"{key}={value}"])
         for secret, variable in sorted(component.secrets.items()):
             if os.environ.get(variable):
                 command.extend(["--secret", f"id={secret},env={variable}"])
@@ -973,12 +951,6 @@ class Project:
                 resolved=resolved,
             )
         return resolved
-
-    def clean(self, names: list[str]) -> None:
-        """Removes the selected components' cached artifacts and metadata."""
-        components = [self.component(name) for name in names]
-        for component in components:
-            self.cache.clean(component)
 
     def check(self) -> dict[str, list[str]]:
         """Validates all manifests and declared inputs without consulting artifact caches."""
@@ -1378,90 +1350,6 @@ class Project:
         if dependency_hashes is None:
             return None
         return self.source_hash(component, dependency_hashes)
-
-    def artifact_path_for(self, reference: str) -> Path | None:
-        """Returns a cached artifact path for a component or component:artifact."""
-        name, artifact = _dependency_parts(reference)
-        component = self.component(name)
-        if component.artifact_type == "docker_image":
-            raise ComponentError(
-                f"Component {name} is cached in the local Docker daemon and has no "
-                "artifact file"
-            )
-        if component.named_artifacts and ":" not in reference:
-            raise ComponentError(
-                f"Component {name}: select an artifact using component:artifact"
-            )
-        if artifact not in component.artifact_names:
-            raise ComponentError(f"Component {name}: unknown artifact {artifact}")
-        source_hash = self.source_hash_for(name)
-        if source_hash is None:
-            return None
-        artifact_hashes = self.cache.lookup(component, source_hash)
-        if artifact_hashes is None:
-            return None
-        return self.cache.artifact_path(component, artifact_hashes[artifact])
-
-    def artifact_sizes_for(self, reference: str) -> dict[str, int] | None:
-        """Returns artifact sizes in bytes for a component, or None if any is unavailable.
-
-        A bare component name covers all of its artifacts; component:artifact selects one.
-        Nothing is downloaded or pulled: artifacts missing locally are sized by querying
-        the remote S3 object or ECR image.
-        """
-        name, artifact = _dependency_parts(reference)
-        component = self.component(name)
-        if component.named_artifacts and ":" not in reference:
-            selected = component.artifact_names
-        elif artifact not in component.artifact_names:
-            raise ComponentError(f"Component {name}: unknown artifact {artifact}")
-        else:
-            selected = [artifact]
-        source_hash = self.source_hash_for(name)
-        if source_hash is None:
-            return None
-        hashes = self.cache.lookup_hashes(component, source_hash)
-        if hashes is None:
-            return None
-        sizes: dict[str, int] = {}
-        for artifact_name in selected:
-            artifact_hash = hashes[artifact_name]
-            if component.artifact_type == "docker_image":
-                size = self.cache.image_size(component, artifact_hash)
-                if size is None and self._docker_image_exists(artifact_hash):
-                    size = int(_run([
-                        "docker", "image", "inspect", "--format={{.Size}}",
-                        _local_image_tag(artifact_hash),
-                    ]))
-            else:
-                size = self.cache.artifact_size(component, artifact_hash)
-            if size is None:
-                return None
-            label = f"{name}:{artifact_name}" if component.named_artifacts else name
-            sizes[label] = size
-        return sizes
-
-    def docker_image_for(self, name: str) -> str | None:
-        """Returns an image reference usable with docker, or None if it is not cached.
-
-        Prefers a registry reference, then the local build tag, then the local image ID.
-        Images are never pulled.
-        """
-        component = self.component(name)
-        if component.artifact_type != "docker_image":
-            raise ComponentError(f"Component {name} is not a Docker image")
-        source_hash = self.source_hash_for(name)
-        if source_hash is None:
-            return None
-        hashes = self.cache.lookup(component, source_hash)
-        if hashes is None or (
-            self._requires_local_image and not self._docker_image_exists(hashes[name])
-        ):
-            return None
-        reference = self.cache.image_reference(component, hashes[name])
-        if reference is not None:
-            return reference
-        return _local_image_tag(hashes[name])
 
 
 def _container_value(value: str | Path, *, mounts: dict[Path, Path]) -> str:

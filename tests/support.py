@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -11,7 +12,6 @@ import pytest
 
 FORGE_ROOT = Path(__file__).resolve().parents[1]
 SOURCE_ROOT = FORGE_ROOT / "src"
-SCRIPT = SOURCE_ROOT / "torq/forge/forge.py"
 sys.path.insert(0, str(SOURCE_ROOT))
 
 from torq.forge import _common, cache, cli, component, git_objects, project, remote_cache
@@ -51,6 +51,29 @@ class _ForgeModuleProxy:
 components = _ForgeModuleProxy(
     (_common, cache, component, git_objects, project, remote_cache, cli)
 )
+
+
+def _artifact_path(project, reference: str) -> Path | None:
+    """Returns the cached file of a component or component:artifact, fetching it if remote."""
+    name, artifact = components._dependency_parts(reference)
+    component = project.component(name)
+    hashes = project.cache.lookup_hashes(component, project.source_hash_for(name))
+    return None if hashes is None else project.cache.fetch_artifact(component, hashes[artifact])
+
+
+def _remove_from_local_cache(project, name: str) -> None:
+    """Removes a component's artifacts and records from the local cache only."""
+    for directory in ("artifacts", "metadata", "source-ids"):
+        shutil.rmtree(project.cache.root / directory / name, ignore_errors=True)
+
+
+def _write_image_component(directory: Path, repo: Path) -> None:
+    """Writes a docker_image manifest and its Dockerfile in a component directory."""
+    dockerfile = directory / "Dockerfile"
+    dockerfile.write_text("FROM scratch\n")
+    (directory / "manifest.yml").write_text(
+        f"type: docker_image\ndockerfile: {dockerfile.relative_to(repo).as_posix()}\n"
+    )
 
 
 def _git(repo: Path, *args: str) -> None:

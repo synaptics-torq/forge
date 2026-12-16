@@ -153,10 +153,6 @@ Manifest-consuming commands do not use a checkout or these options:
 `COMPONENT[:ARTIFACT]` selects an output from a component that declares named
 artifacts. A plain component name is sufficient for single-artifact components.
 `build` and `check` require at least one component; manifest output is optional.
-The old `check` is now `check-components`, and `check-cache` is now `check`.
-The old non-batch cache check and `--batch` flag are removed: `check` always
-uses batch behavior. `--json-output` and `--manifest` are replaced by
-`--artifact-manifest`. The `clean` and `get-source-hash` commands are removed.
 
 ### Examples
 
@@ -195,19 +191,16 @@ Common fields:
 | `dependencies` | List of component names or `component:artifact` references. A dependency on a multi-artifact component must select its artifact. |
 | `sources` | Additional repository paths available to Docker builds and included in the source hash. The component directory itself is included automatically. |
 | `submodules` | Submodules to check out for declared sources. List enclosing submodules as well as nested ones; listing a submodule does not itself add its contents to `sources`. |
-| `runner` | Run `build.sh` natively on Linux (`ubuntu-24.04`) or macOS (`macos-26`) instead of in a Docker image. |
+| `runner` | For an archive component, run `build.sh` natively on Linux (`ubuntu-24.04`) or macOS (`macos-26`) instead of in a Docker image. |
 | `docker_image` | For an archive component, its build image: `{type: hub, tag: IMAGE}` for a registry image, or `{type: component, name: COMPONENT}` for a Docker-image component built by Forge. |
-| `dockerfile` | For a `docker_image` component, the Dockerfile path. Forge builds it from declared sources and dependency artifacts. |
-| `build_args` | Mapping of Docker build-argument names to values; requires `dockerfile`. |
+| `dockerfile` | Required for a `docker_image` component: the Dockerfile path. Forge builds it from declared sources and dependency artifacts. |
 | `secrets` | Mapping of Docker secret IDs to host environment-variable names. Only variables present in the environment are passed to Docker. |
 | `passthrough_environment` | List of host environment-variable names to pass through to the build script. |
 | `sccache` | Boolean enabling sccache for a `build.sh` build. It is not supported with a Dockerfile build. |
 
 Archive components must declare exactly one of `artifact` or `artifacts`.
 Their `build.sh` is run from the repository root in the selected build
-environment. A `docker_image` component normally declares `dockerfile`; if it
-uses `build.sh` instead, it must declare a native `runner` and create the image
-named by `TORQ_COMPONENT_IMAGE`.
+environment. A `docker_image` component is built from its `dockerfile`.
 
 The build environment also provides `TORQ_COMPONENT`,
 `TORQ_COMPONENT_SOURCE_HASH`, `TORQ_COMPONENT_DEPENDENCIES` (JSON), and one

@@ -4,6 +4,8 @@ import pytest
 import shutil
 
 from .support import (
+    _write_image_component,
+    _artifact_path,
     _commit,
     _create_repo,
     components,
@@ -250,7 +252,7 @@ def test_compare_docker_dependency_without_daemon(
     repo = tmp_path / "repo"
     _create_repo(repo)
     manifest = repo / "build/components/base/manifest.yml"
-    manifest.write_text("type: docker_image\n")
+    _write_image_component(manifest.parent, repo)
     _commit(repo, "use image dependency")
     original = components.Project(repo, tmp_path / "cache", "HEAD")
     build = repo / "build/components/base/build.sh"
@@ -331,7 +333,7 @@ def test_source_ids_reused_without_reading_source_trees(
     with monkeypatch.context() as direct_lookup:
         direct_lookup.setattr(reader, "_resolve_dependencies", unexpected_dependencies)
         assert reader.source_hash_for("app") == built["app"].source_hash
-        assert reader.artifact_path_for("app").read_text() == "first"
+        assert _artifact_path(reader, "app").read_text() == "first"
     if remote:
         assert not any(
             "/base/" in call[2]
@@ -419,7 +421,7 @@ def test_legacy_remote_cache_computes_and_caches_missing_source_ids(
         if "/source-ids/" in key:
             del remote_storage.objects[key]
     reader = components.Project(repo, tmp_path / "reader", "HEAD", s3_caches=locations)
-    assert reader.artifact_path_for("app").read_text() == "first"
+    assert _artifact_path(reader, "app").read_text() == "first"
 
     def unexpected_source_read(*args):
         pytest.fail("Legacy lookups must populate the local source ID cache")
@@ -521,37 +523,6 @@ def test_debug_logging_is_limited_to_forge_logger(
     finally:
         root_logger.setLevel(original_root_level)
         components.logger.setLevel(original_forge_level)
-
-
-def test_clean_removes_only_selected_component_cache(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    repo = tmp_path / "repo"
-    _create_repo(repo)
-    cache = tmp_path / "cache"
-    project = components.Project(repo, cache, "HEAD")
-    built = project.build(["app"])
-    app_artifact = project.cache.artifact_path(
-        built["app"].component, built["app"].artifact_hash
-    )
-    assert app_artifact.is_file()
-    assert (cache / "metadata/app" / f"{built['app'].source_hash}.json").is_file()
-
-    project.clean(["base"])
-
-    assert not (cache / "artifacts/base").exists()
-    assert not (cache / "metadata/base").exists()
-    assert not (cache / "source-ids/base").exists()
-    assert (cache / "source-ids/app").is_dir()
-    assert app_artifact.is_file()
-    assert (cache / "metadata/app" / f"{built['app'].source_hash}.json").is_file()
-    assert project.source_hash_for("app") == built["app"].source_hash
-    assert project.artifact_path_for("app") == app_artifact
-    assert not project.check_cache(["app"])
-    rebuilt = project.build(["app"])
-    assert rebuilt["app"].artifact_hash == built["app"].artifact_hash
 
 
 def test_named_artifacts_build_cache_and_dependency_selection(

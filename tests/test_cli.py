@@ -8,7 +8,10 @@ import tarfile
 import yaml
 
 from .support import (
-    SCRIPT,
+    _write_image_component,
+    _remove_from_local_cache,
+    FORGE_ROOT,
+    SOURCE_ROOT,
     _commit,
     _create_repo,
     components,
@@ -17,8 +20,9 @@ from .support import (
 
 def test_source_launcher_help(tmp_path: Path) -> None:
     result = subprocess.run(
-        [sys.executable, str(SCRIPT), "--help"],
+        [sys.executable, "-m", "torq.forge", "--help"],
         cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": str(SOURCE_ROOT)},
         capture_output=True,
         text=True,
     )
@@ -83,7 +87,7 @@ def test_check_cache_batch_reports_status_and_reuses_misses(
     assert all(project.check_caches(["app", "base"]).values())
     assert lookups.count("base") == 1
 
-    project.clean(["base"])
+    _remove_from_local_cache(project, "base")
     lookups.clear()
     assert not any(project.check_caches(["app", "base"]).values())
     assert lookups.count("base") == 1
@@ -222,7 +226,7 @@ def test_cache_pretty_summary_includes_named_artifacts_and_build_image(
     )
     image = repo / "build/components/end"
     image.mkdir()
-    (image / "manifest.yml").write_text("type: docker_image\n")
+    _write_image_component(image, repo)
     _commit(repo, "declare named and implicit image dependencies")
     project = components.Project(repo, tmp_path / "cache", "HEAD")
     summary = tmp_path / "summary.md"
@@ -269,7 +273,7 @@ def test_build_json_output_is_written_to_file(
 
 def test_fetch_action_handles_archives_and_plain_files(tmp_path: Path) -> None:
     action = yaml.safe_load(
-        (SCRIPT.parents[3] / ".github/actions/fetch-forge-artifacts/action.yml").read_text()
+        (FORGE_ROOT / ".github/actions/fetch-forge-artifacts/action.yml").read_text()
     )
     run = action["runs"]["steps"][0]["run"]
     content = tmp_path / "content"
@@ -318,7 +322,7 @@ def test_fetch_action_handles_archives_and_plain_files(tmp_path: Path) -> None:
 
 def test_fetch_action_removes_temporary_file_on_download_failure(tmp_path: Path) -> None:
     action = yaml.safe_load(
-        (SCRIPT.parents[3] / ".github/actions/fetch-forge-artifacts/action.yml").read_text()
+        (FORGE_ROOT / ".github/actions/fetch-forge-artifacts/action.yml").read_text()
     )
     forge = tmp_path / "torq-forge"
     forge.write_text("#!/bin/bash\nexit 1\n")
@@ -343,7 +347,7 @@ def test_fetch_action_removes_temporary_file_on_download_failure(tmp_path: Path)
 
 def test_fetch_action_requires_manifest(tmp_path: Path) -> None:
     action = yaml.safe_load(
-        (SCRIPT.parents[3] / ".github/actions/fetch-forge-artifacts/action.yml").read_text()
+        (FORGE_ROOT / ".github/actions/fetch-forge-artifacts/action.yml").read_text()
     )
     assert action["inputs"]["manifest"]["required"] is True
     result = subprocess.run(

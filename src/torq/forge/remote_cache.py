@@ -4,7 +4,6 @@ import argparse
 import base64
 import binascii
 import json
-import logging
 import os
 import re
 import tempfile
@@ -137,12 +136,6 @@ def _configured_cache_settings(
         locations("s3_caches", "s3"), locations("ecr_caches", "ecr"), credentials,
         _sccache_environment(config.get("sccache", {})),
     )
-
-
-def _configured_caches() -> tuple[list[RemoteLocation], list[RemoteLocation]]:
-    """Reads remote caches from the selected YAML configuration file."""
-    s3, ecr, _, _ = _configured_cache_settings()
-    return s3, ecr
 
 
 class RemoteCache(LocalCache):
@@ -451,102 +444,6 @@ class RemoteCache(LocalCache):
         _run(["docker", "tag", reference, _local_image_tag(artifact_hash)])
         return True
 
-    def _hydrate(
-        self, component: Component, hashes: dict[str, ArtifactHash], directory: Path
-    ) -> dict[str, tuple[ArtifactHash, Path | None]] | None:
-        outputs: dict[str, tuple[ArtifactHash, Path | None]] = {}
-        for name, artifact_hash in hashes.items():
-            logger.debug(
-                "Hydrating remote cache output %s for %s (%s)",
-                name,
-                component.name,
-                artifact_hash,
-            )
-            if component.artifact_type == "docker_image":
-                if self.image_exists(artifact_hash):
-                    logger.info("Docker image is already available locally: %s", artifact_hash)
-                elif not self.pull_images:
-                    logger.info("Checking ECR for cached Docker image: %s", artifact_hash)
-                    if self._find_image(component, artifact_hash) is None:
-                        logger.debug("Docker image is not available in ECR: %s", artifact_hash)
-                        return None
-                    logger.info(
-                        "Docker image is available in ECR but image pulling is disabled: %s",
-                        artifact_hash,
-                    )
-                else:
-                    logger.info("Checking ECR for cached Docker image to pull: %s", artifact_hash)
-                    if not self._pull_image(component, artifact_hash):
-                        logger.debug("Docker image is not available in ECR: %s", artifact_hash)
-                        return None
-                    logger.info("Pulled cached Docker image: %s", artifact_hash)
-                outputs[name] = (artifact_hash, None)
-                continue
-            local = self.artifact_path(component, artifact_hash)
-            if local.is_file():
-                logger.info("Using local cached artifact %s for %s", artifact_hash, name)
-                outputs[name] = (artifact_hash, local)
-                continue
-            downloaded = directory / artifact_hash
-            for location in self.s3:
-                logger.info(
-                    "Checking remote artifact %s in %s",
-                    artifact_hash,
-                    location.location,
-                )
-                if self._download(
-                    location, f"artifacts/{component.name}/{artifact_hash}", downloaded
-                ):
-                    if _file_hash(downloaded) != artifact_hash:
-                        raise ComponentError(f"Cached artifact hash mismatch: {location.location}")
-                    logger.info(
-                        "Downloaded cached artifact %s for %s from %s",
-                        artifact_hash,
-                        name,
-                        location.location,
-                    )
-                    outputs[name] = (artifact_hash, downloaded)
-                    break
-            else:
-                logger.debug("Artifact %s is not available in remote S3 caches", artifact_hash)
-                return None
-        return outputs
-
-    def lookup(
-        self, component: Component, source_hash: SourceHash
-    ) -> dict[str, ArtifactHash] | None:
-        hashes = super().lookup(component, source_hash)
-        if hashes is not None and (
-            component.artifact_type != "docker_image"
-            or self.image_exists(hashes[component.name])
-        ):
-            return hashes
-        with tempfile.TemporaryDirectory(prefix="torq-remote-cache-") as temporary:
-            directory = Path(temporary)
-            candidates = [None, *self.s3]
-            for location in candidates:
-                if location is None:
-                    hashes = self.metadata_hashes(component, source_hash)
-                    metadata = self.metadata_dir / component.name / f"{source_hash}.json"
-                else:
-                    staging = LocalCache(directory)
-                    metadata = staging.metadata_dir / component.name / f"{source_hash}.json"
-                    metadata.parent.mkdir(parents=True, exist_ok=True)
-                    if not self._download(
-                        location, f"metadata/{component.name}/{source_hash}.json", metadata
-                    ):
-                        continue
-                    hashes = staging.metadata_hashes(component, source_hash)
-                if hashes is None:
-                    continue
-                outputs = self._hydrate(component, hashes, directory)
-                if outputs is not None:
-                    # A hit only populates L1; it does not promote remote artifacts.
-                    super().store(component, source_hash, outputs)
-                    return hashes
-                logger.warning("Remote cache output set is incomplete: %s", component.name)
-        return None
-
     def lookup_available(
         self, component: Component, source_hash: SourceHash
     ) -> dict[str, ArtifactHash] | None:
@@ -648,15 +545,6 @@ class RemoteCache(LocalCache):
             for location in self.s3
             if self._s3_object_size(location, key) is not None
         ]
-
-    def image_size(self, component: Component, artifact_hash: ArtifactHash) -> int | None:
-        """Returns the compressed size reported by ECR, without pulling the image."""
-        tag = f"{component.name}-{artifact_hash}"
-        for location in self.ecr:
-            size = self.image_size_at(location, tag)
-            if size is not None:
-                return size
-        return None
 
     def image_size_at(self, location: RemoteLocation, tag: str) -> int | None:
         """Returns an ECR tag's compressed size without pulling the image."""

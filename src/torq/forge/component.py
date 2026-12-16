@@ -76,7 +76,6 @@ class Component:
         self.sources = self._manifest_paths("sources")
         self.submodules = self._manifest_paths("submodules")
         self.dockerfile: str | None = None
-        self.build_args = self._manifest_strings("build_args")
         self.secrets = self._manifest_strings("secrets")
         self.passthrough_environment = manifest.get("passthrough_environment", [])
         if not isinstance(self.passthrough_environment, list) or not all(
@@ -110,12 +109,12 @@ class Component:
             )
             if self.dockerfile not in self.sources:
                 self.sources.append(self.dockerfile)
-        if self.build_args and self.dockerfile is None:
-            raise ComponentError(
-                f"{manifest_path}: build_args require dockerfile"
-            )
+        elif self.artifact_type == "docker_image":
+            raise ComponentError(f"{manifest_path}: docker_image components require dockerfile")
         if self.sccache and self.dockerfile is not None:
             raise ComponentError(f"{manifest_path}: sccache requires a build.sh script")
+        if self.runner and self.dockerfile is not None:
+            raise ComponentError(f"{manifest_path}: runner requires a build.sh script")
         for secret, variable in self.secrets.items():
             if not re.fullmatch(r"[A-Za-z0-9_.-]+", secret) or not re.fullmatch(
                 r"[A-Za-z_][A-Za-z0-9_]*", variable

@@ -5,6 +5,9 @@ import json
 import pytest
 
 from .support import (
+    _write_image_component,
+    _artifact_path,
+    _remove_from_local_cache,
     _commit,
     _create_repo,
     components,
@@ -84,7 +87,7 @@ def test_json_image_reference_without_checkout(
     _create_repo(repo)
     image_dir = repo / "build/components/image"
     image_dir.mkdir()
-    (image_dir / "manifest.yml").write_text("type: docker_image\n")
+    _write_image_component(image_dir, repo)
     _commit(repo, "add image")
     config = tmp_path / "config.yml"
     config.write_text(
@@ -280,7 +283,7 @@ def test_remote_archive_build_fanout_and_hydration(
 
     monkeypatch.setattr(fresh, "_build_component", unexpected_build)
     assert fresh.build(["app"])["app"].artifact_hash == built["app"].artifact_hash
-    assert fresh.artifact_path_for("app").read_bytes() == b"first"
+    assert _artifact_path(fresh, "app").read_bytes() == b"first"
     assert fresh.check_cache(["app"])
     for result in built.values():
         key = f"metadata/{result.component.name}/{result.source_hash}.json"
@@ -291,12 +294,10 @@ def test_remote_archive_build_fanout_and_hydration(
         call for call in remote_storage.calls if call[:2] == ["s3", "upload_file"]
     ]
     # Explicitly fetch the dependency before checking offline.
-    assert fresh.artifact_path_for("base").read_bytes() == b"first"
-    # Local hits do not need AWS, and clean remains local-only.
+    assert _artifact_path(fresh, "base").read_bytes() == b"first"
+    # Local hits do not need AWS.
     remote_storage.failures.update(("readonly", "first", "second"))
     assert fresh.check_cache(["app"])
-    fresh.clean(["app"])
-    assert any("/metadata/app/" in key for key in remote_storage.objects)
 
 
 def test_check_and_cached_build_do_not_hydrate_archives(
@@ -374,7 +375,7 @@ def test_manifest_uses_requested_index_without_dependency_metadata(
     cache = tmp_path / "cache"
     writer = components.Project(repo, cache, "HEAD")
     built = writer.build(["app"])
-    writer.clean(["base"])
+    _remove_from_local_cache(writer, "base")
     monkeypatch.setattr(components, "REPO_ROOT", repo)
     output = tmp_path / "manifest.json"
     assert components.main([
@@ -517,7 +518,7 @@ def test_manifest_checks_requested_image_availability(
     _create_repo(repo)
     image = repo / "build/components/image"
     image.mkdir()
-    (image / "manifest.yml").write_text("type: docker_image\n")
+    _write_image_component(image, repo)
     _commit(repo, "add image")
     s3 = [components._remote_location("rw:s3://cache", kind="s3")]
     ecr = [components._remote_location(
@@ -592,7 +593,7 @@ def test_image_hydrated_only_when_needed_by_build(
     _create_repo(repo)
     image = repo / "build/components/image"
     image.mkdir()
-    (image / "manifest.yml").write_text("type: docker_image\n")
+    _write_image_component(image, repo)
     app = repo / "build/components/app"
     manifest = app / "manifest.yml"
     manifest.write_text(manifest.read_text().replace("- base\n", "- image\n"))
@@ -649,13 +650,14 @@ def test_remote_named_outputs_require_complete_verified_set(
         call[:2] == ["s3", "download_file"] and "/artifacts/" in call[2]
         for call in remote_storage.calls
     )
-    assert reader.lookup(component, source_hash) is None
     assert not (reader.metadata_dir / "named" / f"{source_hash}.json").exists()
+    assert reader.fetch_artifact(component, outputs["two"][0]) is None
     remote_storage.objects[second_key] = b"corrupt"
     with pytest.raises(components.ComponentError, match="hash mismatch"):
-        reader.lookup(component, source_hash)
+        reader.fetch_artifact(component, outputs["two"][0])
     remote_storage.objects[second_key] = second
-    assert reader.lookup(component, source_hash) == {
+    assert reader.fetch_artifact(component, outputs["two"][0]).read_text() == "two"
+    assert reader.lookup_available(component, source_hash) == {
         name: value[0] for name, value in outputs.items()
     }
 
@@ -695,7 +697,7 @@ def test_remote_publication_errors_attempt_other_writers(
     assert not any("/metadata/" in url for url in remote_storage.objects)
     assert project.cache.metadata_hashes(component, "a" * 64) is None
     with pytest.raises(components.ComponentError, match="AccessDenied"):
-        project.cache.lookup(component, "a" * 64)
+        project.cache.lookup_hashes(component, "a" * 64)
 
 
 def test_remote_ecr_fanout_pull_and_hash_verification(tmp_path: Path, remote_storage) -> None:
@@ -722,19 +724,19 @@ def test_remote_ecr_fanout_pull_and_hash_verification(tmp_path: Path, remote_sto
     assert set(remote_storage.images) == set(references)
     assert len([call for call in remote_storage.calls if call[:2] == ["docker", "push"]]) == 2
     assert len([call for call in remote_storage.calls if call[:2] == ["docker", "login"]]) == 1
-    # Recover an image using local metadata after it disappears from the daemon.
-    assert cache.lookup(component, source_hash) == {"image": artifact_hash}
+    # Pull an image again after it disappears from the daemon.
+    assert cache._pull_image(component, artifact_hash)
     remote_storage.local_images.clear()
     del remote_storage.images[references[0]]
     fresh = components.RemoteCache(
         tmp_path / "fresh", s3, repos,
         lambda value: f"sha256:{value}" in remote_storage.local_images,
     )
-    assert fresh.lookup(component, source_hash) == {"image": artifact_hash}
+    assert fresh._pull_image(component, artifact_hash)
     remote_storage.local_images.clear()
     remote_storage.images[references[1]] = "sha256:" + "c" * 64
     with pytest.raises(components.ComponentError, match="image hash mismatch"):
-        fresh.lookup(component, source_hash)
+        fresh._pull_image(component, artifact_hash)
 
 
 @pytest.mark.parametrize("indexed", [False, True])
@@ -811,12 +813,12 @@ def test_remote_ecr_lookup_without_pull(tmp_path: Path, remote_storage) -> None:
     remote_storage.local_images.clear()
     remote_storage.calls.clear()
     fresh = components.RemoteCache(tmp_path / "fresh", s3, repos, exists, pull_images=False)
-    assert fresh.lookup(component, source_hash) == {"image": artifact_hash}
+    assert fresh.lookup_available(component, source_hash) == {"image": artifact_hash}
     assert not any(call[:2] == ["docker", "pull"] for call in remote_storage.calls)
     remote_storage.images.clear()
     assert components.RemoteCache(
         tmp_path / "missing", s3, repos, exists, pull_images=False
-    ).lookup(component, source_hash) is None
+    ).lookup_available(component, source_hash) is None
 
 
 def test_remote_metadata_failure_does_not_publish_local_hit(
@@ -855,7 +857,7 @@ def test_remote_cache_configuration_and_invalid_metadata(
         "ecr_caches: [ro:123456789012.dkr.ecr.eu-west-1.amazonaws.com/images]\n"
     )
     monkeypatch.setenv("TORQ_FORGE_CONFIG", str(config))
-    s3, ecr = components._configured_caches()
+    s3, ecr = components._configured_cache_settings()[:2]
     assert [location.writable for location in s3] == [False, True]
     assert not ecr[0].writable
     for kind, value in (
@@ -913,7 +915,7 @@ def test_cache_configuration_home_and_environment_precedence(
         "ecr_caches:\n  - ro:123456789012.dkr.ecr.eu-west-1.amazonaws.com/images\n"
     )
     monkeypatch.setenv("TORQ_FORGE_CONFIG", str(selected))
-    s3, ecr = components._configured_caches()
+    s3, ecr = components._configured_cache_settings()[:2]
     assert [location.location for location in s3] == [
         "s3://readonly", "s3://first", "s3://second",
     ]
@@ -951,19 +953,19 @@ def test_remote_cache_cli_options_are_rejected(option: str, location: str) -> No
 def test_cache_configuration_optional_default_and_path_expansion(
     monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    assert components._configured_caches() == ([], [])
+    assert components._configured_cache_settings()[:2] == ([], [])
     config = Path.home() / "caches.yml"
     config.parent.mkdir(parents=True)
     config.write_text("s3_caches: [ro:s3://selected]\n")
     monkeypatch.setenv("TORQ_FORGE_CONFIG", "~/caches.yml")
-    assert components._configured_caches() == (
+    assert components._configured_cache_settings()[:2] == (
         [components.RemoteLocation(False, "s3://selected")], [],
     )
     monkeypatch.chdir(Path.home())
     monkeypatch.setenv("TORQ_FORGE_CONFIG", "caches.yml")
-    assert components._configured_caches()[0][0].location == "s3://selected"
+    assert components._configured_cache_settings()[:2][0][0].location == "s3://selected"
     config.write_text("{}\n")
-    assert components._configured_caches() == ([], [])
+    assert components._configured_cache_settings()[:2] == ([], [])
 
 
 def test_cache_configuration_aws_credentials_are_used_for_remote_clients(
@@ -1079,4 +1081,4 @@ def test_cache_configuration_explicit_path_errors(
         path.mkdir()
     monkeypatch.setenv("TORQ_FORGE_CONFIG", str(path) if selection else "")
     with pytest.raises(components.ComponentError):
-        components._configured_caches()
+        components._configured_cache_settings()[:2]

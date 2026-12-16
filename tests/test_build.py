@@ -9,6 +9,7 @@ import sys
 import yaml
 
 from .support import (
+    _artifact_path,
     _commit,
     _create_repo,
     _install_fake_docker,
@@ -275,7 +276,7 @@ def test_sccache_build_lifecycle(
         assert not project.check_cache(["base"])
     else:
         project.build(["base"])
-        assert project.artifact_path_for("base").read_text() == "first"
+        assert _artifact_path(project, "base").read_text() == "first"
         project.build(["base"])  # Cache hits must not start another daemon.
 
     calls = [json.loads(line) for line in fake_sccache.read_text().splitlines()]
@@ -421,7 +422,7 @@ def test_manifest_passthrough_preserves_unset_and_rejects_parameter_overlap(
     monkeypatch.delenv("OPTIONAL_SETTING", raising=False)
     project = components.Project(repo, tmp_path / "cache", "HEAD")
     project.build(["base"])
-    assert project.artifact_path_for("base").read_text() == "unset"
+    assert _artifact_path(project, "base").read_text() == "unset"
     conflicting = components.Project(
         repo, tmp_path / "cache", "HEAD",
         parameters={"base": {"OPTIONAL_SETTING": "value"}},
@@ -506,7 +507,7 @@ def test_native_runner_build_reuses_cache_and_rejects_wrong_platform(
         project.build(["base"])
     monkeypatch.setattr(components.sys, "platform", "darwin")
     built = project.build(["base"])["base"]
-    assert project.artifact_path_for("base").read_text() == "base"
+    assert _artifact_path(project, "base").read_text() == "base"
     monkeypatch.setattr(components.sys, "platform", "linux")
     assert project.build(["base"])["base"].source_hash == built.source_hash
 
@@ -528,11 +529,11 @@ def test_build_parameters_are_scoped_hashed_and_forwarded(tmp_path: Path) -> Non
     first = original.build(["app"])
     changed = components.Project(repo, cache, "HEAD", parameters={"base": {"VERSION": "1.2"}})
     second = changed.build(["app"])
-    assert changed.artifact_path_for("base").read_text() == "1.2"
+    assert _artifact_path(changed, "base").read_text() == "1.2"
     assert second["base"].source_hash != first["base"].source_hash
     assert second["app"].source_hash != first["app"].source_hash
     assert original.check_cache(["app"])
-    assert original.artifact_path_for("app").read_text() == "original"
+    assert _artifact_path(original, "app").read_text() == "original"
     unchanged = components.Project(repo, cache, "HEAD", parameters={"app": {"VERSION": "2"}})
     assert unchanged.source_hash_for("base") == first["base"].source_hash
     with pytest.raises(components.ComponentError, match="Unknown components"):
@@ -754,7 +755,6 @@ def test_docker_image_component_build_context(
     (image / "manifest.yml").write_text(
         "type: docker_image\n"
         f"dockerfile: build/components/{name}/Dockerfile\n"
-        "build_args:\n  MODE: release\n"
         "secrets:\n  github_token: GITHUB_TOKEN\n"
         "submodules:\n  - vendor/fixture\n"
         "sources:\n  - selected.txt\n"
@@ -787,8 +787,6 @@ def test_docker_image_component_build_context(
     assert digest == recorded["images"][output_image].removeprefix("sha256:")
     assert build_call[build_call.index("--tag") + 1] == output_image
     assert build_call[build_call.index("--file") + 1] == component.dockerfile
-    for key, value in component.build_args.items():
-        assert f"{key}={value}" in build_call
     assert build_call[build_call.index("--secret") + 1] == (
         "id=github_token,env=GITHUB_TOKEN"
     )
@@ -845,7 +843,6 @@ def test_manifest_docker_build_cache_and_dockerfile_invalidation(
     (image / "manifest.yml").write_text(
         "type: docker_image\n"
         "dockerfile: Dockerfile\nsources:\n  - input.txt\n"
-        "build_args:\n  EXAMPLE: value\n"
         "dependencies:\n  - base\n"
     )
     (repo / "Dockerfile").write_text("FROM scratch\nCOPY input.txt /\n")
@@ -853,14 +850,6 @@ def test_manifest_docker_build_cache_and_dockerfile_invalidation(
     _commit(repo, "add manifest-only Docker component")
     project = components.Project(repo, tmp_path / "cache", "HEAD")
     first = project.build(["image"])["image"]
-    image_id = components._local_image_tag(first.artifact_hash)
-
-    def unexpected_dependencies(*args, **kwargs):
-        pytest.fail("Cached Docker image retrieval must not resolve dependencies")
-
-    with monkeypatch.context() as direct_lookup:
-        direct_lookup.setattr(project, "_resolve_dependencies", unexpected_dependencies)
-        assert project.docker_image_for("image") == image_id
     monkeypatch.setattr(components, "REPO_ROOT", repo)
     manifest = tmp_path / "manifest.json"
     manifest.write_text(json.dumps({"image": project.describe(first)}))
@@ -882,11 +871,7 @@ def test_manifest_docker_build_cache_and_dockerfile_invalidation(
     assert not project.cache.artifact_path(
         first.component, first.artifact_hash
     ).exists()
-    with pytest.raises(components.ComponentError, match="local Docker daemon"):
-        project.artifact_path_for("image")
     assert project.check_cache(["image"])
-    with pytest.raises(components.ComponentError, match="not a Docker image"):
-        project.docker_image_for("base")
     project.build(["image"])
     recorded = json.loads(state.read_text())
     assert sum(call[0] == "build" for call in recorded["calls"]) == 1
@@ -895,7 +880,6 @@ def test_manifest_docker_build_cache_and_dockerfile_invalidation(
     recorded["images"].pop(components._local_image_tag(first.artifact_hash))
     state.write_text(json.dumps(recorded))
     assert not project.check_cache(["image"])
-    assert project.docker_image_for("image") is None
     assert components.main(
         [
             "--ignore-dirty",
@@ -928,9 +912,8 @@ def test_manifest_docker_build_cache_and_dockerfile_invalidation(
         ("dockerfile: ../Dockerfile\n", "stay within the repository"),
         ("dockerfile: /Dockerfile\n", "stay within the repository"),
         ("dockerfile: null\n", "non-empty relative path"),
-        ("build_args: []\n", "build_args must map"),
-        ("build_args:\n  EXAMPLE: 1\n", "build_args must map"),
-        ("build_args:\n  EXAMPLE: value\n", "require dockerfile"),
+        ("", "docker_image components require dockerfile"),
+        ("runner: macos-26\ndockerfile: Dockerfile\n", "runner requires a build.sh"),
         ("sccache: enabled\n", "sccache must be a boolean"),
         ("sccache: true\ndockerfile: Dockerfile\n", "sccache requires a build.sh"),
         ("passthrough_environment: {}\n", "passthrough_environment must be a list"),
