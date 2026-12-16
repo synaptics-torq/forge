@@ -4,6 +4,7 @@ import pytest
 import shutil
 
 from .support import (
+    _source_hash,
     _write_image_component,
     _artifact_path,
     _commit,
@@ -280,8 +281,8 @@ def test_dependency_build_cache_and_invalidation(tmp_path: Path) -> None:
     _create_repo(repo)
     project = components.Project(repo, tmp_path / "cache", "HEAD")
 
-    assert len(project.source_hash_for("base")) == 64
-    assert project.source_hash_for("app") is None
+    assert len(_source_hash(project, "base")) == 64
+    assert _source_hash(project, "app") is None
 
     initial = project.build(["app"])
     assert list(initial) == ["base", "app"]
@@ -290,18 +291,18 @@ def test_dependency_build_cache_and_invalidation(tmp_path: Path) -> None:
         initial["app"].component, initial["app"].artifact_hash
     )
     assert app_artifact.read_text() == "first"
-    assert project.check_cache(["app"])
+    assert all(project.check_caches(["app"]).values())
 
     base_build = repo / "build/components/base/build.sh"
     base_build.write_text("#!/bin/bash\nset -e\nprintf second > base-output\n")
     _commit(repo, "change base build input")
     updated = components.Project(repo, tmp_path / "cache", "HEAD")
 
-    assert not updated.check_cache(["app"])
+    assert not all(updated.check_caches(["app"]).values())
     rebuilt = updated.build(["app"])
     assert rebuilt["base"].source_hash != initial["base"].source_hash
     assert rebuilt["app"].source_hash != initial["app"].source_hash
-    assert updated.check_cache(["app"])
+    assert all(updated.check_caches(["app"]).values())
     assert len(list((tmp_path / "cache" / "worktrees").glob("*/checkout"))) == 1
 
 
@@ -331,8 +332,8 @@ def test_source_ids_reused_without_reading_source_trees(
 
     monkeypatch.setattr(reader, "_source_object_id", unexpected_source_read)
     with monkeypatch.context() as direct_lookup:
-        direct_lookup.setattr(reader, "_resolve_dependencies", unexpected_dependencies)
-        assert reader.source_hash_for("app") == built["app"].source_hash
+        direct_lookup.setattr(components, "_Resolution", unexpected_dependencies)
+        assert _source_hash(reader, "app") == built["app"].source_hash
         assert _artifact_path(reader, "app").read_text() == "first"
     if remote:
         assert not any(
@@ -340,7 +341,7 @@ def test_source_ids_reused_without_reading_source_trees(
             for call in remote_storage.calls[previous_calls:]
             if call[:2] == ["s3", "download_file"]
         )
-    assert reader.check_cache(["app"])
+    assert all(reader.check_caches(["app"]).values())
     assert reader.build(["app"])["app"].source_hash == built["app"].source_hash
     assert writes == [
         call for call in remote_storage.calls if call[:2] == ["s3", "upload_file"]
@@ -377,12 +378,11 @@ def test_source_id_cache_tracks_transitive_parameters(
     def unexpected_dependencies(*args, **kwargs):
         pytest.fail("Parameter variants must be readable without dependency artifacts")
 
-    for reader in (project, changed, unchanged):
-        monkeypatch.setattr(reader, "_resolve_dependencies", unexpected_dependencies)
-    assert project.source_hash_for("top") == first.source_hash
-    assert changed.source_hash_for("top") == second.source_hash
+    monkeypatch.setattr(components, "_Resolution", unexpected_dependencies)
+    assert _source_hash(project, "top") == first.source_hash
+    assert _source_hash(changed, "top") == second.source_hash
     # Parameters for a dependent do not invalidate its producer's index.
-    assert unchanged.source_hash_for("app") == project.source_hash_for("app")
+    assert _source_hash(unchanged, "app") == _source_hash(project, "app")
 
 
 @pytest.mark.parametrize("remote", [False, True])
@@ -404,7 +404,7 @@ def test_invalid_cached_source_ids_are_errors(
         path.parent.mkdir(parents=True)
         path.write_text(invalid)
     with pytest.raises(components.ComponentError, match="Invalid cached source ID"):
-        project.source_hash_for("base")
+        _source_hash(project, "base")
     with pytest.raises(components.ComponentError, match="Invalid cached source ID"):
         project.compare(project)
 
@@ -427,7 +427,7 @@ def test_legacy_remote_cache_computes_and_caches_missing_source_ids(
         pytest.fail("Legacy lookups must populate the local source ID cache")
 
     monkeypatch.setattr(reader, "_source_object_id", unexpected_source_read)
-    assert reader.source_hash_for("app") == built["app"].source_hash
+    assert _source_hash(reader, "app") == built["app"].source_hash
     assert not any("/source-ids/" in key for key in remote_storage.objects)
 
 
@@ -438,7 +438,7 @@ def test_source_id_publication_failure_can_be_retried(
     _create_repo(repo)
     locations = [components._remote_location("rw:s3://cache", kind="s3")]
     project = components.Project(repo, tmp_path / "cache", "HEAD", s3_caches=locations)
-    source_hash = project.source_hash_for("base")
+    source_hash = _source_hash(project, "base")
     upload = project.cache._upload
 
     def fail_source_id(location, key, source):
@@ -458,7 +458,7 @@ def test_source_id_publication_failure_can_be_retried(
         pytest.fail("Retry must publish the source ID to the remote cache")
 
     monkeypatch.setattr(reader, "_source_object_id", unexpected_source_read)
-    assert reader.source_hash_for("base") == built.source_hash
+    assert _source_hash(reader, "base") == built.source_hash
 
 
 def test_build_logs_component_boundaries(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
@@ -570,8 +570,8 @@ def test_named_artifacts_build_cache_and_dependency_selection(
         assert project.cache.artifact_path(
             result.component, result.artifact_hash
         ).read_text() == contents
-        assert project.source_hash_for(name) == result.source_hash
-    assert project.check_cache(["app", "both"])
+        assert _source_hash(project, name) == result.source_hash
+    assert all(project.check_caches(["app", "both"]).values())
 
     monkeypatch.setattr(components, "REPO_ROOT", repo)
     assert components.main(["build", "--cache-dir", str(cache), "base"]) == 0
@@ -582,7 +582,7 @@ def test_named_artifacts_build_cache_and_dependency_selection(
     project.cache.artifact_path(
         producer.component, producer.artifact_hashes["other"]
     ).unlink()
-    assert not project.check_cache(["base"])
+    assert not all(project.check_caches(["base"]).values())
     assert project.build(["base"])["base"].artifact_hashes == producer.artifact_hashes
 
     build = base / "build.sh"
@@ -604,4 +604,19 @@ def test_dependency_cycles_are_reported(tmp_path: Path) -> None:
     project = components.Project(repo, tmp_path / "cache", "HEAD")
 
     with pytest.raises(components.ComponentError, match="dependency cycle"):
-        project.check_cache(["app"])
+        all(project.check_caches(["app"]).values())
+
+
+def test_build_skips_missing_dependencies_of_cached_components(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    built = components.Project(repo, tmp_path / "cache", "HEAD").build(["app"])
+    base = built["base"]
+    base.component.project.cache.artifact_path(base.component, base.artifact_hash).unlink()
+    project = components.Project(repo, tmp_path / "cache", "HEAD")
+    monkeypatch.setattr(project, "_build_component", lambda *args: pytest.fail("app is cached"))
+
+    assert list(project.build(["app"])) == ["app"]
+    assert project.check_caches(["app"]) == {"app": None}

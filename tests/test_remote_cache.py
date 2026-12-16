@@ -5,6 +5,7 @@ import json
 import pytest
 
 from .support import (
+    _source_hash,
     _write_image_component,
     _artifact_path,
     _remove_from_local_cache,
@@ -101,7 +102,7 @@ def test_json_image_reference_without_checkout(
     project = components.Project(repo, cache_dir, "HEAD", s3_caches=s3, ecr_caches=ecr)
     component = project.component("image")
     artifact_hash = "b" * 64
-    project.cache.store(component, project.source_hash_for("image"), {
+    project.cache.store(component, _source_hash(project, "image"), {
         "image": (artifact_hash, None),
     })
     manifest = tmp_path / "results.json"
@@ -284,7 +285,7 @@ def test_remote_archive_build_fanout_and_hydration(
     monkeypatch.setattr(fresh, "_build_component", unexpected_build)
     assert fresh.build(["app"])["app"].artifact_hash == built["app"].artifact_hash
     assert _artifact_path(fresh, "app").read_bytes() == b"first"
-    assert fresh.check_cache(["app"])
+    assert all(fresh.check_caches(["app"]).values())
     for result in built.values():
         key = f"metadata/{result.component.name}/{result.source_hash}.json"
         assert json.loads((fresh.cache.root / key).read_text()) == json.loads(
@@ -297,7 +298,7 @@ def test_remote_archive_build_fanout_and_hydration(
     assert _artifact_path(fresh, "base").read_bytes() == b"first"
     # Local hits do not need AWS.
     remote_storage.failures.update(("readonly", "first", "second"))
-    assert fresh.check_cache(["app"])
+    assert all(fresh.check_caches(["app"]).values())
 
 
 def test_check_and_cached_build_do_not_hydrate_archives(
@@ -526,7 +527,7 @@ def test_manifest_checks_requested_image_availability(
     )]
     writer = components.Project(repo, tmp_path / "writer", "HEAD", s3_caches=s3, ecr_caches=ecr)
     component = writer.component("image")
-    source_hash = writer.source_hash_for("image")
+    source_hash = _source_hash(writer, "image")
     assert source_hash is not None
     writer.cache.store_source_hash(component, source_hash, publish=True)
     writer.cache.store(component, source_hash, {"image": ("b" * 64, None)})
@@ -607,7 +608,7 @@ def test_image_hydrated_only_when_needed_by_build(
     )]
     writer = components.Project(repo, tmp_path / "writer", "HEAD", s3_caches=s3, ecr_caches=ecr)
     component = writer.component("image")
-    source_hash = writer.source_hash_for("image")
+    source_hash = _source_hash(writer, "image")
     assert source_hash is not None
     artifact_hash = "b" * 64
     writer.cache.store_source_hash(component, source_hash, publish=True)
@@ -831,7 +832,7 @@ def test_remote_metadata_failure_does_not_publish_local_hit(
         for name in ("first", "second")
     ]
     project = components.Project(repo, tmp_path / "cache", "HEAD", s3_caches=locations)
-    source_hash = project.source_hash_for("base")
+    source_hash = _source_hash(project, "base")
     upload = project.cache._upload
 
     def fail_metadata(location, key, source):
@@ -871,10 +872,10 @@ def test_remote_cache_configuration_and_invalid_metadata(
     with pytest.raises(components.ComponentError, match="require an S3 cache"):
         components.Project(repo, tmp_path / "cache", "HEAD", ecr_caches=ecr)
     project = components.Project(repo, tmp_path / "cache", "HEAD", s3_caches=s3)
-    source_hash = project.source_hash_for("base")
+    source_hash = _source_hash(project, "base")
     remote_storage.objects[f"s3://first/prefix/metadata/base/{source_hash}.json"] = b"{}"
     with pytest.raises(components.ComponentError, match="Invalid cache metadata"):
-        project.check_cache(["base"])
+        all(project.check_caches(["base"]).values())
 
 
 def test_queries_never_pull_images(monkeypatch: pytest.MonkeyPatch) -> None:

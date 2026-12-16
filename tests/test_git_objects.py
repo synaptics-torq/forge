@@ -7,6 +7,7 @@ import pytest
 from torq.forge import _common
 
 from .support import (
+    _source_hash,
     _commit,
     _create_repo,
     _git,
@@ -87,7 +88,7 @@ def test_only_declared_submodules_are_checked_out(
         resolved.component, resolved.artifact_hash
     )
     assert artifact.read_text() == ("present" if include_nested else "absent")
-    assert project.source_hash_for("base") == resolved.source_hash
+    assert _source_hash(project, "base") == resolved.source_hash
     worktree = next((tmp_path / "cache/worktrees").glob("*/checkout"))
     assert (worktree / "vendor/parent/.git").is_file()
     assert not (worktree / "vendor/parent/deps/unlisted/.git").exists()
@@ -123,8 +124,8 @@ def test_submodule_hash_only_tracks_listed_sources(
     _git(root / "vendor/source", "pull", "--ff-only")
     _commit(root, "advance submodule for unlisted change")
     unlisted = components.Project(root, cache, "HEAD")
-    assert unlisted.source_hash_for("base") == source_hash
-    assert unlisted.check_cache(["base"])
+    assert _source_hash(unlisted, "base") == source_hash
+    assert all(unlisted.check_caches(["base"]).values())
     capsys.readouterr()
     original.compare(unlisted)
     assert "vendor/source/selected.txt: changed" not in capsys.readouterr().out
@@ -134,9 +135,9 @@ def test_submodule_hash_only_tracks_listed_sources(
     _git(root / "vendor/source", "pull", "--ff-only")
     _commit(root, "advance submodule for selected change")
     selected = components.Project(root, cache, "HEAD")
-    assert selected.source_hash_for("base") != source_hash
-    assert not selected.check_cache(["base"])
-    assert original.source_hash_for("base") == source_hash
+    assert _source_hash(selected, "base") != source_hash
+    assert not all(selected.check_caches(["base"]).values())
+    assert _source_hash(original, "base") == source_hash
     original.compare(selected)
     assert "vendor/source/selected.txt: changed" in capsys.readouterr().out
 
@@ -195,15 +196,13 @@ def test_submodule_hash_fetches_only_listed_path_objects(
         "sources:\n  - vendor/source/src/listed\n"
     )
     _commit(root, "declare listed source")
-    expected = components.Project(root, tmp_path / "cache", "HEAD").source_hash_for(
-        "base"
-    )
+    expected = _source_hash(components.Project(root, tmp_path / "cache", "HEAD"), "base")
 
     clone = tmp_path / "clone"
     _git(tmp_path, "clone", "-q", str(root), str(clone))
     cache = tmp_path / "clone-cache"
     project = components.Project(clone, cache, "HEAD")
-    assert project.source_hash_for("base") == expected
+    assert _source_hash(project, "base") == expected
     assert not any((clone / "vendor/source").iterdir())
     assert not list(clone.glob(".git/worktrees/*"))
 

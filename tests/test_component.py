@@ -128,7 +128,7 @@ def test_invalid_named_dependency(tmp_path: Path, reference: str, error: str) ->
     _commit(repo, "add invalid named dependency")
     project = components.Project(repo, tmp_path / "cache", "HEAD")
     with pytest.raises(components.ComponentError, match=error):
-        project.check_cache(["app"])
+        all(project.check_caches(["app"]).values())
     with pytest.raises(components.ComponentError, match=error):
         project.compare(project)
 
@@ -148,7 +148,7 @@ def test_missing_named_output_does_not_publish_cache_metadata(tmp_path: Path) ->
         project.build(["base"])
     assert not (cache / "metadata/base").exists()
     assert not (cache / "artifacts/base").exists()
-    assert not project.check_cache(["base"])
+    assert not all(project.check_caches(["base"]).values())
 
 
 @pytest.mark.parametrize(

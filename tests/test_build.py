@@ -9,6 +9,7 @@ import sys
 import yaml
 
 from .support import (
+    _source_hash,
     _artifact_path,
     _commit,
     _create_repo,
@@ -196,12 +197,12 @@ def test_sccache_environment_is_not_passed_or_hashed(
     repo = tmp_path / "repo"
     _create_repo(repo)
     project = components.Project(repo, tmp_path / "cache", "HEAD")
-    expected = project.source_hash_for("base")
+    expected = _source_hash(project, "base")
 
     monkeypatch.setenv("SCCACHE_BUCKET", "bucket")
     monkeypatch.setenv("SCCACHE_REGION", "eu-west-1")
     monkeypatch.setenv("SCCACHE_S3_KEY_PREFIX", "prefix")
-    assert project.source_hash_for("base") == expected
+    assert _source_hash(project, "base") == expected
     project.build(["base"])
 
     environment = json.loads(state.read_text())["run_environments"][0]
@@ -273,7 +274,7 @@ def test_sccache_build_lifecycle(
             components.ComponentError, match=rf"Command failed \({expected_status}\)"
         ):
             project.build(["base"])
-        assert not project.check_cache(["base"])
+        assert not all(project.check_caches(["base"]).values())
     else:
         project.build(["base"])
         assert _artifact_path(project, "base").read_text() == "first"
@@ -349,7 +350,7 @@ def test_sccache_configuration_precedence_and_hashes(
         repo, tmp_path / "other-cache", "HEAD",
         sccache_environment={"SCCACHE_BUCKET": "other-bucket"},
     )
-    assert original.source_hash_for("base") == changed.source_hash_for("base")
+    assert _source_hash(original, "base") == _source_hash(changed, "base")
 
 
 @pytest.mark.parametrize("value", ["SCCACHE_BUCKET", "OTHER=value", "=value"])
@@ -532,10 +533,10 @@ def test_build_parameters_are_scoped_hashed_and_forwarded(tmp_path: Path) -> Non
     assert _artifact_path(changed, "base").read_text() == "1.2"
     assert second["base"].source_hash != first["base"].source_hash
     assert second["app"].source_hash != first["app"].source_hash
-    assert original.check_cache(["app"])
+    assert all(original.check_caches(["app"]).values())
     assert _artifact_path(original, "app").read_text() == "original"
     unchanged = components.Project(repo, cache, "HEAD", parameters={"app": {"VERSION": "2"}})
-    assert unchanged.source_hash_for("base") == first["base"].source_hash
+    assert _source_hash(unchanged, "base") == first["base"].source_hash
     with pytest.raises(components.ComponentError, match="Unknown components"):
         components.Project(repo, cache, "HEAD", parameters={"typo": {"VERSION": "2"}})
     with pytest.raises(components.ComponentError, match="string environment variables"):
@@ -554,7 +555,7 @@ def test_component_build_receives_its_source_hash(tmp_path: Path) -> None:
     project = components.Project(repo, tmp_path / "cache", "HEAD")
     result = project.build(["base"])
 
-    assert result["base"].source_hash == project.source_hash_for("base")
+    assert result["base"].source_hash == _source_hash(project, "base")
     artifact = project.cache.artifact_path(
         result["base"].component, result["base"].artifact_hash
     )
@@ -871,7 +872,7 @@ def test_manifest_docker_build_cache_and_dockerfile_invalidation(
     assert not project.cache.artifact_path(
         first.component, first.artifact_hash
     ).exists()
-    assert project.check_cache(["image"])
+    assert all(project.check_caches(["image"]).values())
     project.build(["image"])
     recorded = json.loads(state.read_text())
     assert sum(call[0] == "build" for call in recorded["calls"]) == 1
@@ -879,7 +880,7 @@ def test_manifest_docker_build_cache_and_dockerfile_invalidation(
 
     recorded["images"].pop(components._local_image_tag(first.artifact_hash))
     state.write_text(json.dumps(recorded))
-    assert not project.check_cache(["image"])
+    assert not all(project.check_caches(["image"]).values())
     assert components.main(
         [
             "--ignore-dirty",

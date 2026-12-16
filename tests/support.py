@@ -53,11 +53,22 @@ components = _ForgeModuleProxy(
 )
 
 
+def _source_hash(project, name: str) -> str | None:
+    """Returns a component's source hash, or None if a dependency has no recorded outputs."""
+    component = project.component(name)
+    cached = project.cache.lookup_source_hash(component)
+    if cached is not None:
+        return cached
+    resolution = components._Resolution(project, [name])
+    hashes = resolution._dependency_hashes(component, resolution.hashes)
+    return None if hashes is None else project.source_hash(component, hashes)
+
+
 def _artifact_path(project, reference: str) -> Path | None:
     """Returns the cached file of a component or component:artifact, fetching it if remote."""
     name, artifact = components._dependency_parts(reference)
     component = project.component(name)
-    hashes = project.cache.lookup_hashes(component, project.source_hash_for(name))
+    hashes = project.cache.lookup_hashes(component, _source_hash(project, name))
     return None if hashes is None else project.cache.fetch_artifact(component, hashes[artifact])
 
 
