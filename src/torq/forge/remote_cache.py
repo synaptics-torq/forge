@@ -9,6 +9,8 @@ import re
 import tempfile
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
 
@@ -45,6 +47,29 @@ def _remote_location(value: str, *, kind: str) -> RemoteLocation:
     if valid is None:
         raise argparse.ArgumentTypeError(f"Invalid {kind.upper()} cache location: {location}")
     return RemoteLocation(mode == "rw", location.rstrip("/"))
+
+
+# A hit keeps its S3 objects for at least this long (see README.md, "Expiring S3 caches"): the
+# jobs that read its manifest download them later.
+RUN_MARGIN = timedelta(days=1)
+
+
+def _s3_object(location: RemoteLocation, key: str) -> tuple[str, str]:
+    """The bucket and object key of key in an S3 cache."""
+    bucket, _, prefix = location.location.removeprefix("s3://").partition("/")
+    return bucket, f"{prefix}/{key}" if prefix else key
+
+
+def _expiry_date(head: dict[str, Any]) -> datetime | None:
+    """When a lifecycle rule of its bucket expires an object, from its HeadObject response."""
+    match = re.search(r'expiry-date="([^"]+)"', head.get("Expiration") or "")
+    if match is None:
+        return None
+    try:
+        return parsedate_to_datetime(match.group(1))
+    except (TypeError, ValueError):
+        logger.warning("Unknown S3 expiry date: %s", head["Expiration"])
+        return None
 
 
 def _sccache_environment(value: Any) -> dict[str, str]:
@@ -515,6 +540,65 @@ class Cache(LocalCache):
             logger.warning("Cache output set is incomplete: %s", component.name)
         return None
 
+    def keep_unexpired(
+        self, component: Component, source_hash: SourceHash, hashes: dict[str, ArtifactHash],
+    ) -> None:
+        """
+        Keeps the S3 objects of a hit that a manifest lists from expiring while the runs that read
+        the manifest use them.
+        """
+        if not any(location.writable for location in self.s3):
+            return
+        self._keep_object_unexpired(_metadata_key(component, source_hash))
+        if component.artifact_type != "docker_image":
+            for artifact_hash in hashes.values():
+                self._keep_object_unexpired(f"artifacts/{component.name}/{artifact_hash}")
+
+    def _keep_object_unexpired(self, key: str) -> None:
+        """
+        If a lifecycle rule of their buckets expires the copies of key, keeps one for RUN_MARGIN
+        at least (see README.md, "Expiring S3 caches"): copies it onto itself in the writable
+        caches once half its lifetime has passed, which restarts it, or into the first writable
+        cache if read-only caches alone have it. A failed copy is only a warning: the hit can
+        still be used until the object expires.
+        """
+        now = datetime.now(timezone.utc)
+        copies = [
+            (location, head) for location in self.s3
+            if (head := self._s3_head(location, key)) is not None
+        ]
+        kept = False
+        for location, head in copies:
+            expiry = _expiry_date(head)
+            if expiry is None:
+                return
+            age, lifetime = now - head["LastModified"], expiry - head["LastModified"]
+            if location.writable and (age > lifetime / 2 or expiry - now < RUN_MARGIN):
+                kept = self._copy(location, location, key) or kept
+            elif expiry - now >= RUN_MARGIN:
+                kept = True
+        if copies and not kept and not any(location.writable for location, _ in copies):
+            writable = next(location for location in self.s3 if location.writable)
+            self._copy(copies[0][0], writable, key)
+
+    def _copy(self, source: RemoteLocation, destination: RemoteLocation, key: str) -> bool:
+        """Copies key between S3 caches, or onto itself, within S3; False, with a warning, if not."""
+        source_object = _s3_object(source, key)
+        bucket, object_key = _s3_object(destination, key)
+        # S3 copies an object onto itself only to change its metadata; Forge stores none, so
+        # replacing it with none changes nothing else
+        same = source_object == (bucket, object_key)
+        try:
+            self._get_s3_client().copy(
+                {"Bucket": source_object[0], "Key": source_object[1]}, bucket, object_key,
+                ExtraArgs={"MetadataDirective": "REPLACE"} if same else None,
+            )
+        except (ClientError, BotoCoreError, RetriesExceededError) as error:
+            logger.warning("S3 copy failed for s3://%s/%s: %s", bucket, object_key, error)
+            return False
+        logger.info("Kept s3://%s/%s from expiring", bucket, object_key)
+        return True
+
     def artifact_size(
         self, component: Component, artifact_hash: ArtifactHash
     ) -> int | None:
@@ -529,10 +613,14 @@ class Cache(LocalCache):
         return None
 
     def _s3_object_size(self, location: RemoteLocation, key: str) -> int | None:
-        bucket, _, prefix = location.location.removeprefix("s3://").partition("/")
-        object_key = f"{prefix}/{key}" if prefix else key
+        head = self._s3_head(location, key)
+        return None if head is None else int(head["ContentLength"])
+
+    def _s3_head(self, location: RemoteLocation, key: str) -> dict[str, Any] | None:
+        """The HeadObject response of key in an S3 cache, or None if it does not have it."""
+        bucket, object_key = _s3_object(location, key)
         try:
-            head = self._get_s3_client().head_object(Bucket=bucket, Key=object_key)
+            return self._get_s3_client().head_object(Bucket=bucket, Key=object_key)
         except ClientError as error:
             status_code = error.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
             if status_code == 404 or error.response.get("Error", {}).get("Code") in (
@@ -546,7 +634,6 @@ class Cache(LocalCache):
             raise ComponentError(
                 f"S3 lookup failed for s3://{bucket}/{object_key}: {error}"
             ) from error
-        return int(head["ContentLength"])
 
     def archive_locations(self, component: Component, artifact_hash: ArtifactHash) -> list[str]:
         """Returns configured S3 objects that currently contain this artifact."""

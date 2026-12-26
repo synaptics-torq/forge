@@ -253,6 +253,25 @@ aws_credentials:
   # aws_session_token: YOUR_SESSION_TOKEN
 ```
 
+### Expiring S3 caches
+
+A lifecycle rule of an S3 bucket can expire its objects some days after their upload. S3 then
+removes them later, at a time it does not announce. A cache hit uploads nothing, so the objects
+of a component that does not change would expire while runs still use them, and a manifest
+written before their removal would list objects that a later download does not find.
+
+When it writes the manifest entry of a hit, Forge therefore reads the expiry date that S3 reports
+for the hit's metadata record and archives, in every S3 cache:
+
+- In a writable cache, it copies an object onto itself, within S3, once half of its lifetime has
+  passed or when it expires within a day. The copy restarts its lifetime, so the objects of the
+  components that runs use do not expire.
+- If read-only caches alone hold an object that expires within a day, it copies the object into
+  the first writable cache, which the manifest then lists too.
+
+Objects that do not expire are left as they are, and nothing is copied without a writable cache.
+A failed copy is only a warning. Docker images in ECR caches are not covered.
+
 
 ## Artifact manifest JSON
 
@@ -267,6 +286,8 @@ the YAML component definition. There is no enclosing metadata or version field.
 - The optional pretty summary reports the same independent statuses as the JSON.
 - A miss is exactly `{"hit": false}`; no hashes or locations are known.
   Inspect `hit` in the JSON rather than the exit status to detect misses.
+- Writing the entry of a hit may copy its S3 objects within S3, so that they do not expire
+  before the jobs that read the manifest download them (see "Expiring S3 caches").
 
 ### Entry fields
 

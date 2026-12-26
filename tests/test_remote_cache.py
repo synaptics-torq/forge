@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 import hashlib
@@ -1083,3 +1084,95 @@ def test_cache_configuration_explicit_path_errors(
     monkeypatch.setenv("TORQ_FORGE_CONFIG", str(path) if selection else "")
     with pytest.raises(components.ComponentError):
         components._configured_cache_settings()[:2]
+
+
+def _expiring_hits(tmp_path: Path, written: list[str], read: list[str]):
+    """Builds app and base into the caches written; returns a project that reads the caches read."""
+    repo = tmp_path / "repo"
+    _create_repo(repo)
+    writer = components.Project(repo, tmp_path / "writer", "HEAD", s3_caches=[
+        components._remote_location(value, kind="s3") for value in written
+    ])
+    writer.build(["app"])
+    reader = components.Project(repo, tmp_path / "reader", "HEAD", s3_caches=[
+        components._remote_location(value, kind="s3") for value in read
+    ])
+    return reader
+
+
+def _describe_hits(reader, remote_storage) -> tuple[dict[str, dict], list[list[str]]]:
+    remote_storage.calls.clear()
+    descriptions = {
+        name: reader.describe(result)
+        for name, result in reader.check_caches(["base", "app"]).items()
+    }
+    return descriptions, [call[2:] for call in remote_storage.calls if call[1] == "copy"]
+
+
+def _age(remote_storage, days: float) -> None:
+    for url in remote_storage.objects:
+        remote_storage.modified[url] = datetime.now(timezone.utc) - timedelta(days=days)
+
+
+def test_manifest_hits_restart_the_lifetime_of_expiring_objects(
+    tmp_path: Path, remote_storage,
+) -> None:
+    reader = _expiring_hits(tmp_path, ["rw:s3://cache"], ["rw:s3://cache"])
+    kept = sorted(
+        url for url in remote_storage.objects if "/artifacts/" in url or "/metadata/" in url
+    )
+    assert len(kept) == 4
+    _age(remote_storage, 5)
+    assert _describe_hits(reader, remote_storage)[1] == []  # no lifecycle rule
+
+    remote_storage.expire_days["cache"] = 7
+    _age(remote_storage, 2)
+    assert _describe_hits(reader, remote_storage)[1] == []  # in the first half of its lifetime
+
+    _age(remote_storage, 5)
+    old = remote_storage.modified[kept[0]]
+    descriptions, copies = _describe_hits(reader, remote_storage)
+    assert sorted(copies) == [[url, url] for url in kept]
+    assert all(remote_storage.modified[url] > old for url in kept)
+    assert descriptions["app"]["archive_locations"]["app"] == [
+        url for url in kept if "/artifacts/app/" in url
+    ]
+    assert _describe_hits(reader, remote_storage)[1] == []
+
+
+def test_manifest_hits_copy_expiring_read_only_objects_into_a_writable_cache(
+    tmp_path: Path, remote_storage,
+) -> None:
+    reader = _expiring_hits(
+        tmp_path, ["rw:s3://protected"], ["rw:s3://wip", "ro:s3://protected"],
+    )
+    remote_storage.expire_days.update(protected=7, wip=7)
+    _age(remote_storage, 5)
+    descriptions, copies = _describe_hits(reader, remote_storage)
+    assert copies == []  # main runs refresh them: they expire in more than a day
+    archive = descriptions["app"]["archive_locations"]["app"][0]
+    assert archive.startswith("s3://protected/artifacts/app/")
+
+    _age(remote_storage, 7)
+    descriptions, copies = _describe_hits(reader, remote_storage)
+    kept = sorted(
+        url for url in remote_storage.objects
+        if url.startswith("s3://protected/") and ("/artifacts/" in url or "/metadata/" in url)
+    )
+    assert sorted(copies) == [[url, url.replace("s3://protected/", "s3://wip/")] for url in kept]
+    assert descriptions["app"]["archive_locations"]["app"] == [
+        archive.replace("s3://protected/", "s3://wip/"), archive,
+    ]
+
+
+def test_a_failed_copy_of_an_expiring_object_is_a_warning(
+    tmp_path: Path, remote_storage, caplog: pytest.LogCaptureFixture,
+) -> None:
+    reader = _expiring_hits(tmp_path, ["rw:s3://cache"], ["rw:s3://cache"])
+    remote_storage.expire_days["cache"] = 7
+    _age(remote_storage, 5)
+    remote_storage.copy_failures.update(remote_storage.objects)
+    descriptions, copies = _describe_hits(reader, remote_storage)
+    assert len(copies) == 4
+    assert descriptions["app"]["archive_locations"]["app"][0].startswith("s3://cache/")
+    assert caplog.text.count("S3 copy failed") == 4
