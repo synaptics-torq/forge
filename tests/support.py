@@ -1,4 +1,6 @@
 import base64
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 import hashlib
 import json
 import os
@@ -133,6 +135,10 @@ def _create_repo(repo: Path) -> None:
 @pytest.fixture
 def remote_storage(monkeypatch: pytest.MonkeyPatch):
     objects: dict[str, bytes] = {}
+    # when each object was uploaded or copied, and the days after which a bucket expires them
+    modified: dict[str, datetime] = {}
+    expire_days: dict[str, int] = {}
+    copy_failures: set[str] = set()
     images: dict[str, str] = {}
     local_images: set[str] = set()
     calls: list[list[str]] = []
@@ -162,7 +168,19 @@ def remote_storage(monkeypatch: pytest.MonkeyPatch):
                 raise client_error("AccessDenied", "HeadObject")
             if url not in objects:
                 raise client_error("NoSuchKey", "HeadObject")
-            return {"ContentLength": len(objects[url])}
+            head = {
+                "ContentLength": len(objects[url]),
+                "LastModified": modified.setdefault(url, datetime.now(timezone.utc)),
+            }
+            if Bucket in expire_days:
+                # S3 rounds the expiry date to the next midnight UTC
+                expiry = (head["LastModified"] + timedelta(days=expire_days[Bucket] + 1)).replace(
+                    hour=0, minute=0, second=0, microsecond=0
+                )
+                head["Expiration"] = (
+                    f'expiry-date="{format_datetime(expiry, usegmt=True)}", rule-id="expire"'
+                )
+            return head
 
         def download_file(self, bucket: str, key: str, filename: str) -> None:
             url = f"s3://{bucket}/{key}"
@@ -179,6 +197,18 @@ def remote_storage(monkeypatch: pytest.MonkeyPatch):
             if bucket in failures:
                 raise client_error("AccessDenied", "PutObject")
             objects[url] = Path(filename).read_bytes()
+            modified[url] = datetime.now(timezone.utc)
+
+        def copy(self, CopySource: dict[str, str], Bucket: str, Key: str, ExtraArgs=None) -> None:
+            source = f"s3://{CopySource['Bucket']}/{CopySource['Key']}"
+            url = f"s3://{Bucket}/{Key}"
+            calls.append(["s3", "copy", source, url])
+            if url in copy_failures:
+                raise client_error("AccessDenied", "CopyObject")
+            if source == url and (ExtraArgs or {}).get("MetadataDirective") != "REPLACE":
+                raise client_error("InvalidRequest", "CopyObject")
+            objects[url] = objects[source]
+            modified[url] = datetime.now(timezone.utc)
 
     class FakeECR:
         def __init__(self, region: str):
@@ -265,7 +295,8 @@ def remote_storage(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(components, "_run", run)
     return SimpleNamespace(
         objects=objects, images=images, local_images=local_images,
-        calls=calls, failures=failures,
+        calls=calls, failures=failures, modified=modified, expire_days=expire_days,
+        copy_failures=copy_failures,
     )
 
 FAKE_DOCKER = r'''#!/usr/bin/env python3

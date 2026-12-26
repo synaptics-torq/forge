@@ -856,6 +856,8 @@ class Project:
 
     def describe(self, result: ResolvedComponent) -> dict[str, Any]:
         """Describes a resolved component for JSON output."""
+        # before the archive locations: a copy that keeps an archive may add one
+        self.cache.keep_unexpired(result.component, result.source_hash, result.artifact_hashes)
         description: dict[str, Any] = {
             "hit": True,
             "source_hash": result.source_hash,
